@@ -1479,19 +1479,51 @@ impl BrowserView {
         self.retain_created_page(creation.clone())?;
         // Seed the capability from the native create reply BEFORE its first refresh. Asking
         // page_access(PageId) here would adopt a replacement reconciled during that await.
+        let created_target = creation.original.target_id.clone();
         let creating_view = self.with_expected_created_page(&creation.original)?;
         let access = PageAccess::new(creating_view.clone(), creation.original);
-        if let Some(group) = opts.tab_group_id {
-            let fresh = access.fresh().await?;
-            creating_view
-                .cdp(
-                    "Browser.addTabsToGroup",
-                    json!({"groupId":group,"tabIds":[fresh.tab_id.0]}),
-                    None,
-                )
-                .await?;
+        // neo-local: grouping races with parallel opens into the same group (the group's
+        // member set changes between admission reads) and fails with group_out_of_scope.
+        // Retry it, and if the tab still cannot be grouped or read, close it instead of
+        // leaving an about:blank tab behind.
+        let grouped: Result<PageInfo, CoreError> = async {
+            if let Some(group) = opts.tab_group_id {
+                let mut attempt = 0u64;
+                loop {
+                    let fresh = access.fresh().await?;
+                    let added = creating_view
+                        .cdp(
+                            "Browser.addTabsToGroup",
+                            json!({"groupId":group,"tabIds":[fresh.tab_id.0]}),
+                            None,
+                        )
+                        .await;
+                    match added {
+                        Ok(_) => break,
+                        Err(CoreError::Target(TargetError::GroupOutOfScope(_))) if attempt < 4 => {
+                            attempt += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(60 * attempt)).await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            access.fresh().await
         }
-        let settled = access.fresh().await?;
+        .await;
+        let settled = match grouped {
+            Ok(page) => page,
+            Err(err) => {
+                let _ = creating_view
+                    .cdp(
+                        "Browser.closeTab",
+                        json!({"targetId":created_target.as_str()}),
+                        None,
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
         self.load_opened(settled, Arc::new(access), url).await
     }
 

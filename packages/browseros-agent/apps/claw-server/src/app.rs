@@ -408,12 +408,8 @@ impl AppState {
     /// same tool-list change that ultrafast sends.
     #[must_use]
     pub fn withheld_features(&self) -> browseros_core::WithheldFeatures {
-        if self.config.mode.is_hosted() || self.ultrafast.is_on() {
-            browseros_core::WithheldFeatures::none()
-        } else {
-            browseros_core::WithheldFeatures::none()
-                .with(browseros_core::NativeFeature::ProfileTargeting)
-        }
+        // neo-local: profile targeting stays available without a paid plan.
+        browseros_core::WithheldFeatures::none()
     }
 
     /// Follows the plan: ultrafast is on while it includes it. When that changes, SKILL.md files
