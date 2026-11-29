@@ -26,6 +26,8 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/browseros-ai/BrowserOS"
 
 [workspace.dependencies]
+# neo-local: downscale screenshots ourselves so Chromium never scales the visible view.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 harness-integrations = { path = "crates/harness-integrations" }
 browseros-cdp = { path = "crates/browseros-cdp" }
 neo-captcha = { path = "crates/neo-sdk/neo-captcha" }

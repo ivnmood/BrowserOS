@@ -16,6 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 base64.workspace = true
+image.workspace = true
 uuid.workspace = true
 # Only behind the `ts-rs` feature below.
 ts-rs = { workspace = true, optional = true }

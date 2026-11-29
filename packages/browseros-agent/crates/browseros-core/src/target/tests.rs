@@ -435,9 +435,12 @@ impl Native {
                 }
                 reply
             }
+            "Page.captureScreenshot" => json!({"data": crate::screenshot::test_png_base64(40, 20)}),
             "Runtime.evaluate" => {
                 if params["expression"] == "document.readyState" {
                     json!({"result":{"value":"complete"}})
+                } else if params["expression"] == "window.devicePixelRatio" {
+                    json!({"result":{"value":2.0}})
                 } else {
                     json!({"result":{"value":session.map(SessionId::as_str).unwrap_or("root")}})
                 }
@@ -3779,5 +3782,134 @@ async fn withheld_profile_choice_admits_a_task_bound_to_default() -> TestResult 
     };
     let view = withheld_view(native, Some(default_binding)).await;
     assert_eq!(view.admission_error(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_capture_screenshot_with_clip_scale_is_sent_at_scale_one_and_downscaled() -> TestResult
+{
+    use base64::Engine;
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let page = page_id(&scoped, 1).await?;
+    let session = scoped.page_session(page.clone()).await?;
+    let params = json!({"format":"png","clip":{"x":0,"y":0,"width":20,"height":10,"scale":0.5}});
+    let result = scoped
+        .cdp(
+            "Page.captureScreenshot",
+            params.clone(),
+            Some(&session.session_id),
+        )
+        .await?;
+    let sent = native.calls("Page.captureScreenshot");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].params["clip"]["scale"], json!(1.0));
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(result["data"].as_str().ok_or("no data")?)?;
+    let image = image::load_from_memory(&bytes)?;
+    assert_eq!((image.width(), image.height()), (20, 10));
+    // The JSON-string path rewrites the same way.
+    let raw = scoped
+        .cdp_json_for_page(page, "Page.captureScreenshot", &params.to_string())
+        .await?;
+    let sent = native.calls("Page.captureScreenshot");
+    assert_eq!(sent[1].params["clip"]["scale"], json!(1.0));
+    let raw: Value = serde_json::from_str(&raw)?;
+    let bytes =
+        base64::engine::general_purpose::STANDARD.decode(raw["data"].as_str().ok_or("no data")?)?;
+    assert_eq!(image::load_from_memory(&bytes)?.width(), 20);
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_capture_guards_oversized_clips_and_labels_reencoded_webp() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let page = page_id(&scoped, 1).await?;
+    let session = scoped.page_session(page.clone()).await?;
+    // 1440x10000 CSS at DPR 2 is 20000 px tall at full scale: refused below scale 1, never sent.
+    let big = |scale: f64| json!({"format":"png","clip":{"x":0,"y":0,"width":1440,"height":10000,"scale":scale}});
+    let error = scoped
+        .cdp(
+            "Page.captureScreenshot",
+            big(0.3),
+            Some(&session.session_id),
+        )
+        .await
+        .err()
+        .ok_or("oversized capture admitted")?;
+    assert!(
+        error.to_string().contains("capture area too large"),
+        "{error}"
+    );
+    let error = scoped
+        .cdp_json_for_page(
+            page.clone(),
+            "Page.captureScreenshot",
+            &big(0.3).to_string(),
+        )
+        .await
+        .err()
+        .ok_or("oversized json capture admitted")?;
+    assert!(
+        error.to_string().contains("capture area too large"),
+        "{error}"
+    );
+    assert!(native.calls("Page.captureScreenshot").is_empty());
+    // An oversized clip is refused at any scale other than 1, so Chromium never sees one.
+    let error = scoped
+        .cdp(
+            "Page.captureScreenshot",
+            big(2.0),
+            Some(&session.session_id),
+        )
+        .await
+        .err()
+        .ok_or("oversized upscale admitted")?;
+    assert!(
+        error.to_string().contains("capture area too large"),
+        "{error}"
+    );
+    // An upscale whose output passes the limit is refused too: 6000x6000 CSS at DPR 2 fits at
+    // full scale (12000 px) but 12000 * 2 does not.
+    let upscale =
+        json!({"format":"png","clip":{"x":0,"y":0,"width":6000,"height":6000,"scale":2.0}});
+    let error = scoped
+        .cdp("Page.captureScreenshot", upscale, Some(&session.session_id))
+        .await
+        .err()
+        .ok_or("oversized output admitted")?;
+    assert!(
+        error.to_string().contains("capture area too large"),
+        "{error}"
+    );
+    assert!(native.calls("Page.captureScreenshot").is_empty());
+    // Exactly scale 1 passes through, even when large.
+    scoped
+        .cdp(
+            "Page.captureScreenshot",
+            big(1.0),
+            Some(&session.session_id),
+        )
+        .await?;
+    assert_eq!(
+        native.calls("Page.captureScreenshot")[0].params["clip"]["scale"],
+        json!(1.0)
+    );
+    // A resized webp request comes back as png and says so.
+    let webp = json!({"format":"webp","clip":{"x":0,"y":0,"width":20,"height":10,"scale":0.5}});
+    let result = scoped
+        .cdp(
+            "Page.captureScreenshot",
+            webp.clone(),
+            Some(&session.session_id),
+        )
+        .await?;
+    assert_eq!(result["mimeType"], "image/png");
+    let raw = scoped
+        .cdp_json_for_page(page, "Page.captureScreenshot", &webp.to_string())
+        .await?;
+    let raw: Value = serde_json::from_str(&raw)?;
+    assert_eq!(raw["mimeType"], "image/png");
     Ok(())
 }

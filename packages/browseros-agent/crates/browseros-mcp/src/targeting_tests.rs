@@ -1262,9 +1262,10 @@ async fn bound_viewport_screenshot_measures_and_captures_only_through_guarded_pa
         );
     }
     // The fixture display is 2x, and the default capture is one image pixel per CSS pixel.
+    // neo-local: the 0.5 is applied by downscaling; CDP always gets scale 1.0.
     assert_eq!(
         page_calls[1].params["clip"],
-        json!({ "x": 3.0, "y": 4.0, "width": 1280.0, "height": 800.0, "scale": 0.5 })
+        json!({ "x": 3.0, "y": 4.0, "width": 1280.0, "height": 800.0, "scale": 1.0 })
     );
 
     let before = connection.calls().len();
@@ -1991,10 +1992,15 @@ async fn tools_and_run_share_the_default_profile_without_a_selection() -> anyhow
     );
     assert_eq!(run["value"]["windows"], json!(1));
     data(call(&ctx, "history", json!({})).await?)?;
-    let created = data(call(&ctx, "windows", json!({ "action": "create" })).await?)?;
+    // neo-local: `windows create` is refused while the profile has a visible normal window
+    // (here Default's window 50). The refusal names the default profile's window, which still
+    // shows the tool resolves the shared default profile.
+    let refused = call(&ctx, "windows", json!({ "action": "create" })).await?;
+    assert!(refused.is_error, "{}", text(&refused));
     assert!(
-        created["window"]["windowId"].as_i64().is_some(),
-        "{created}"
+        text(&refused).contains("window 50 is already open in this profile"),
+        "{}",
+        text(&refused)
     );
 
     for (method, params) in creations(&connection) {

@@ -1502,7 +1502,8 @@ impl BrowserView {
                         Ok(_) => break,
                         Err(CoreError::Target(TargetError::GroupOutOfScope(_))) if attempt < 4 => {
                             attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(60 * attempt)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(60 * attempt))
+                                .await;
                         }
                         Err(err) => return Err(err),
                     }
@@ -1700,6 +1701,64 @@ impl BrowserView {
         params: Value,
         session: Option<&SessionId>,
     ) -> Result<Value, CoreError> {
+        // neo-local: agents can send Page.captureScreenshot with clip.scale through raw CDP.
+        // Send it at scale 1.0 and downscale the result so the visible tab is never scaled.
+        if method == "Page.captureScreenshot" {
+            let dpr = if crate::screenshot::unscaled_params(params.clone())
+                .1
+                .is_some()
+            {
+                // The probe is bounded: a JS dialog would otherwise hold it for up to 60 s.
+                self.raw_capture_dpr(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        self.cdp_inner(
+                            "Runtime.evaluate",
+                            json!({"expression":"window.devicePixelRatio","returnByValue":true}),
+                            session,
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+                )
+            } else {
+                1.0
+            };
+            let requested_format = params.get("format").cloned();
+            let (params, scale) = crate::screenshot::unscaled_params_checked(params, dpr)?;
+            let sent = params.clone();
+            let mut result = self.cdp_inner(method, params, session).await?;
+            if let Some(scale) = scale
+                && let Some(data) = result.get("data").and_then(Value::as_str)
+            {
+                let data =
+                    crate::screenshot::downscale_capture(data.to_string(), scale, &sent).await;
+                result["data"] = Value::String(data);
+                if sent.get("format") != requested_format.as_ref() {
+                    result["mimeType"] = json!("image/png");
+                }
+            }
+            return Ok(result);
+        }
+        self.cdp_inner(method, params, session).await
+    }
+
+    /// neo-local: the device pixel ratio out of a `Runtime.evaluate` reply, 2.0 (a typical
+    /// Retina display, so the size guard errs on the cautious side) when it cannot be read.
+    fn raw_capture_dpr(&self, reply: Option<Value>) -> f64 {
+        reply
+            .and_then(|reply| reply["result"]["value"].as_f64())
+            .filter(|dpr| *dpr > 0.0)
+            .unwrap_or(2.0)
+    }
+
+    async fn cdp_inner(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&SessionId>,
+    ) -> Result<Value, CoreError> {
         // Raw CDP passes the native gate before any routing. Only methods and (method,
         // parameter) pairs a FEATURES row lists can be refused; internal calls never send them.
         self.native().check_raw(method, &params)?;
@@ -1740,6 +1799,59 @@ impl BrowserView {
     }
 
     pub async fn cdp_json_for_page(
+        &self,
+        page: PageId,
+        method: &str,
+        params_json: &str,
+    ) -> Result<String, CoreError> {
+        // neo-local: same raw Page.captureScreenshot rewrite as `cdp` (scale 1.0 on the wire,
+        // downscale the result).
+        if method == "Page.captureScreenshot"
+            && let Ok(params) = serde_json::from_str::<Value>(params_json)
+            && crate::screenshot::unscaled_params(params.clone())
+                .1
+                .is_some()
+        {
+            // Bounded: a JS dialog would otherwise hold the probe for up to 60 s.
+            let probe = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                self.cdp_json_for_page_inner(
+                    page.clone(),
+                    "Runtime.evaluate",
+                    r#"{"expression":"window.devicePixelRatio","returnByValue":true}"#,
+                ),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            let dpr = self.raw_capture_dpr(probe);
+            let requested_format = params.get("format").cloned();
+            let (params, scale) = crate::screenshot::unscaled_params_checked(params, dpr)?;
+            if let Some(scale) = scale {
+                let sent = params.clone();
+                let raw = self
+                    .cdp_json_for_page_inner(page, method, &params.to_string())
+                    .await?;
+                let Ok(mut result) = serde_json::from_str::<Value>(&raw) else {
+                    return Ok(raw);
+                };
+                if let Some(data) = result.get("data").and_then(Value::as_str) {
+                    let data =
+                        crate::screenshot::downscale_capture(data.to_string(), scale, &sent).await;
+                    result["data"] = Value::String(data);
+                    if sent.get("format") != requested_format.as_ref() {
+                        result["mimeType"] = json!("image/png");
+                    }
+                }
+                return Ok(result.to_string());
+            }
+        }
+        self.cdp_json_for_page_inner(page, method, params_json)
+            .await
+    }
+
+    async fn cdp_json_for_page_inner(
         &self,
         page: PageId,
         method: &str,

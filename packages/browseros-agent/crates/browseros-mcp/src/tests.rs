@@ -1464,7 +1464,8 @@ async fn retired_window_activate_action_is_rejected() {
 /// click_at takes. "device" keeps the display's density.
 #[tokio::test]
 async fn screenshot_caps_only_supplied_css_dimensions_without_resizing_the_page() {
-    for (options, scale) in [
+    // neo-local: the listed scale is applied by downscaling; CDP always gets scale 1.0.
+    for (options, _scale) in [
         (json!({}), 0.5),
         (json!({ "size": {} }), 0.5),
         (
@@ -1495,7 +1496,7 @@ async fn screenshot_caps_only_supplied_css_dimensions_without_resizing_the_page(
         assert_eq!(
             capture.params["clip"],
             json!({
-                "x": 5.0, "y": 7.0, "width": 1440.0, "height": 1800.0, "scale": scale
+                "x": 5.0, "y": 7.0, "width": 1440.0, "height": 1800.0, "scale": 1.0
             }),
             "{args}"
         );

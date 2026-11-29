@@ -8,7 +8,6 @@ use crate::{
     screenshot::ScreenshotFormat,
     session::{BrowserSession, BrowserSessionHooks},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
@@ -146,9 +145,8 @@ impl Browser {
         }
         let hidden = pointer::hide_for_capture(&session).await;
         let overlay_hidden = overlay::hide_for_capture(&session).await;
-        let screenshot = session
-            .send::<_, CaptureScreenshotResult>("Page.captureScreenshot", Value::Object(params))
-            .await;
+        // neo-local: same chokepoint as every other capture (no clip here, so a pass-through).
+        let screenshot = crate::screenshot::capture_unscaled(&session, Value::Object(params)).await;
         if hidden {
             pointer::restore_after_capture(&session).await;
         }
@@ -166,8 +164,8 @@ impl Browser {
             result => result.ok().flatten().unwrap_or(1.0),
         };
         Ok(BrowserScreenshot {
+            mime_type: screenshot.mime_type(format),
             data: screenshot.data,
-            mime_type: format!("image/{}", format.as_str()),
             device_pixel_ratio: dpr,
         })
     }
@@ -197,9 +195,4 @@ pub struct BrowserScreenshot {
     pub data: String,
     pub mime_type: String,
     pub device_pixel_ratio: f64,
-}
-
-#[derive(Debug, Deserialize)]
-struct CaptureScreenshotResult {
-    data: String,
 }

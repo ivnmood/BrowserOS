@@ -42,6 +42,14 @@ pub enum ScreenshotFormat {
     Webp,
 }
 
+impl CaptureScreenshotResult {
+    /// The mime type of `data`, given the format that was requested.
+    pub(crate) fn mime_type(&self, requested: ScreenshotFormat) -> String {
+        self.mime
+            .map_or_else(|| format!("image/{}", requested.as_str()), str::to_string)
+    }
+}
+
 impl ScreenshotFormat {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -116,8 +124,12 @@ struct Rect {
 }
 
 #[derive(Debug, Deserialize)]
-struct CaptureScreenshotResult {
-    data: String,
+pub(crate) struct CaptureScreenshotResult {
+    pub(crate) data: String,
+    /// neo-local: set when the bytes are not in the requested format (a resized webp request
+    /// comes back as png); `None` means the requested format.
+    #[serde(skip)]
+    pub(crate) mime: Option<&'static str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,10 +247,164 @@ async fn capture_plain_screenshot(
     }
     let captured = captured?;
     Ok(ScreenshotCaptureResult {
+        mime_type: captured.mime_type(format),
         data: captured.data,
-        mime_type: format!("image/{}", format.as_str()),
         annotations: Vec::new(),
     })
+}
+
+/// neo-local: `Page.captureScreenshot` with a `clip.scale` other than 1.0 makes Chromium
+/// temporarily scale the tab's view, and on a visible tab it can stay scaled afterwards (the
+/// page shrinks into the top-left corner). Every capture therefore goes out with scale 1.0 and
+/// is resized here to the pixel size the scaled capture would have had.
+pub(crate) async fn capture_unscaled(
+    session: &ProtocolSession,
+    params: Value,
+) -> Result<CaptureScreenshotResult, CoreError> {
+    let (shot, pending) = send_unscaled(session, params).await?;
+    Ok(finish_unscaled(shot, pending).await)
+}
+
+/// neo-local: what `finish_unscaled` still has to do after the CDP send: the requested scale
+/// and the params that were sent.
+pub(crate) type PendingDownscale = Option<(f64, Value)>;
+
+/// neo-local: the CDP half of `capture_unscaled`, so a caller can put a deadline on the send
+/// alone and run the resize outside it.
+pub(crate) async fn send_unscaled(
+    session: &ProtocolSession,
+    params: Value,
+) -> Result<(CaptureScreenshotResult, PendingDownscale), CoreError> {
+    let (params, scale) = unscaled_params(params);
+    let sent = params.clone();
+    let shot: CaptureScreenshotResult = session.send("Page.captureScreenshot", params).await?;
+    Ok((shot, scale.map(|scale| (scale, sent))))
+}
+
+/// neo-local: the resize half of `capture_unscaled`.
+pub(crate) async fn finish_unscaled(
+    shot: CaptureScreenshotResult,
+    pending: PendingDownscale,
+) -> CaptureScreenshotResult {
+    let Some((scale, sent)) = pending else {
+        return shot;
+    };
+    let mime = if sent.get("format").and_then(Value::as_str) == Some("jpeg") {
+        "image/jpeg"
+    } else {
+        "image/png"
+    };
+    CaptureScreenshotResult {
+        data: downscale_capture(shot.data, scale, &sent).await,
+        mime: Some(mime),
+    }
+}
+
+/// A real PNG of the given size, for tests that need decodable capture data.
+#[cfg(test)]
+pub(crate) fn test_png_base64(width: u32, height: u32) -> String {
+    use base64::Engine;
+    let image = image::RgbaImage::from_pixel(width, height, image::Rgba([200, 30, 30, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode test png");
+    base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+}
+
+/// neo-local: returns `params` with `clip.scale` forced to 1.0, and the scale that was asked for
+/// when it was present and not 1.0. A webp request that needs resizing is sent as png because
+/// the `image` crate here has no webp codec; the result then holds png bytes.
+pub(crate) fn unscaled_params(mut params: Value) -> (Value, Option<f64>) {
+    let scale = params
+        .pointer("/clip/scale")
+        .and_then(Value::as_f64)
+        .filter(|scale| scale.is_finite() && *scale > 0.0 && (*scale - 1.0).abs() > f64::EPSILON);
+    if let Some(scale) = scale {
+        params["clip"]["scale"] = json!(1.0);
+        if params.get("format").and_then(Value::as_str) == Some("webp") {
+            params["format"] = json!("png");
+        }
+        return (params, Some(scale));
+    }
+    (params, None)
+}
+
+/// Chromium's capture limit per side, and a cap on the decoded pixel count, in device pixels.
+const MAX_CAPTURE_SIDE_PX: f64 = 16_384.0;
+const MAX_CAPTURE_PIXELS: f64 = 64_000_000.0;
+
+/// neo-local: `unscaled_params` plus a size guard. A scale other than 1 over a clip whose device-pixel
+/// size at full scale passes Chromium's capture limit would ask for an image it cannot make, so
+/// it is an error, and so is an output (size times scale) past the same limits. Chromium never gets a
+/// scale other than 1.0; a scale of exactly 1 passes through.
+pub(crate) fn unscaled_params_checked(
+    params: Value,
+    dpr: f64,
+) -> Result<(Value, Option<f64>), CoreError> {
+    let (rewritten, scale) = unscaled_params(params.clone());
+    let Some(requested) = scale else {
+        return Ok((rewritten, None));
+    };
+    let side = |key: &str| {
+        params
+            .pointer(&format!("/clip/{key}"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            * dpr
+    };
+    let (width, height) = (side("width"), side("height"));
+    // The capture at full scale and the resized output both have to fit Chromium's limits.
+    let too_large = |width: f64, height: f64| {
+        width > MAX_CAPTURE_SIDE_PX
+            || height > MAX_CAPTURE_SIDE_PX
+            || width * height > MAX_CAPTURE_PIXELS
+    };
+    if too_large(width, height) || too_large(width * requested, height * requested) {
+        return Err(CoreError::Message(
+            "capture area too large at full scale; capture smaller clips or use the screenshot tool with fullPage"
+                .into(),
+        ));
+    }
+    Ok((rewritten, scale))
+}
+
+/// neo-local: resizes a base64 capture by `scale` and re-encodes it in the requested format
+/// (`sent` holds the params that went to CDP). A capture that cannot be decoded is returned
+/// as received rather than failing the screenshot.
+pub(crate) async fn downscale_capture(data: String, scale: f64, sent: &Value) -> String {
+    let jpeg = sent.get("format").and_then(Value::as_str) == Some("jpeg");
+    let quality = sent
+        .get("quality")
+        .and_then(Value::as_u64)
+        .map_or(80, |quality| quality.clamp(1, 100) as u8);
+    let original = data.clone();
+    let resized = tokio::task::spawn_blocking(move || {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.as_bytes())
+            .ok()?;
+        let image = image::load_from_memory(&bytes).ok()?;
+        let width = ((image.width() as f64) * scale).round().max(1.0) as u32;
+        let height = ((image.height() as f64) * scale).round().max(1.0) as u32;
+        let image = image.resize_exact(width, height, image::imageops::FilterType::CatmullRom);
+        let mut out = std::io::Cursor::new(Vec::new());
+        if jpeg {
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+            image.to_rgb8().write_with_encoder(encoder).ok()?;
+        } else {
+            image.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        }
+        Some(base64::engine::general_purpose::STANDARD.encode(out.into_inner()))
+    })
+    .await;
+    match resized {
+        Ok(Some(resized)) => resized,
+        _ => {
+            tracing::warn!("screenshot downscale failed; returning the unscaled capture");
+            original
+        }
+    }
 }
 
 /// One `Page.captureScreenshot` with the SDK's caller-normalized parameters
@@ -248,7 +414,8 @@ async fn capture_without_pointer(
     page_session: &ProtocolSession,
     params: Value,
 ) -> Result<String, CoreError> {
-    let capture = page_session.send::<_, CaptureScreenshotResult>("Page.captureScreenshot", params);
+    // neo-local: through capture_unscaled so clip.scale never reaches Chromium.
+    let capture = capture_unscaled(page_session, params);
     without_pointer(page_session, capture)
         .await
         .map(|shot| shot.data)
@@ -324,8 +491,8 @@ async fn capture_annotated_screenshot(
         }
         let captured = captured?;
         Ok(ScreenshotCaptureResult {
+            mime_type: captured.mime_type(format),
             data: captured.data,
-            mime_type: format!("image/{}", format.as_str()),
             annotations: project_annotations(&annotations, scroll, Some(image_scale)),
         })
     }
@@ -349,18 +516,22 @@ async fn capture_image(
     // Only JPEG viewport captures get the short wait and the fallback; every other format
     // keeps the original format, clip, and CDP behavior.
     if format != ScreenshotFormat::Jpeg || full_page {
-        return page_session.send("Page.captureScreenshot", params).await;
+        // neo-local: capture_unscaled keeps clip.scale at 1.0 on the wire.
+        return capture_unscaled(page_session, params).await;
     }
     // Bound the native capture, then fall back to the screencast. The two are not raced:
     // the fallback owns a Page.startScreencast/stopScreencast pair, and dropping it
     // mid-flight to take a late native result would leave the screencast running on the page.
+    // neo-local: the deadline covers only the CDP send (at scale 1.0); the resize runs after
+    // it, so a slow resize can never trigger the screencast fallback.
     match timeout(
         SCREENSHOT_CAPTURE_DEADLINE,
-        page_session.send("Page.captureScreenshot", params),
+        send_unscaled(page_session, params),
     )
     .await
     {
-        Ok(result) => result,
+        Ok(Ok((shot, pending))) => Ok(finish_unscaled(shot, pending).await),
+        Ok(Err(error)) => Err(error),
         Err(_) => capture_screencast_frame(page_session, options).await,
     }
 }
@@ -450,6 +621,7 @@ async fn capture_screencast_frame(
                 {
                     return Ok(CaptureScreenshotResult {
                         data: data.to_string(),
+                        mime: None,
                     });
                 }
             }
@@ -833,7 +1005,7 @@ fn annotation_number(ref_id: &str) -> i64 {
 mod tests {
     use super::{
         ScreenshotCaptureOptions, ScreenshotCaptureResult, ScreenshotFormat, Viewport,
-        capture_image, capture_plain_screenshot, capture_screencast_frame,
+        capture_image, capture_plain_screenshot, capture_screencast_frame, capture_unscaled,
     };
     use crate::{
         CoreError, ProtocolSession, SessionId,
@@ -1105,6 +1277,79 @@ mod tests {
         // Device ratio 1600/800 = 2 is folded into the caps so the fallback matches native.
         assert_eq!(start.params["maxWidth"], 1600);
         assert_eq!(start.params["maxHeight"], 1200);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_unscaled_sends_scale_one_and_resizes_to_the_requested_scale()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use base64::Engine;
+        let connection = TestConnection::new([(
+            "Page.captureScreenshot",
+            json!({ "data": super::test_png_base64(40, 20) }),
+        )]);
+        let session = ProtocolSession::root(connection.clone());
+        let params =
+            json!({"format":"png","clip":{"x":0,"y":0,"width":20,"height":10,"scale":0.5}});
+        let shot = capture_unscaled(&session, params).await?;
+        let calls = connection.calls()?;
+        assert_eq!(calls[0].params["clip"]["scale"], json!(1.0));
+        assert_eq!(calls[0].params["clip"]["width"], json!(20));
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&shot.data)?;
+        let image = image::load_from_memory(&bytes)?;
+        assert_eq!((image.width(), image.height()), (20, 10));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_unscaled_passes_through_without_a_scale_or_at_scale_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let png = super::test_png_base64(40, 20);
+        for params in [
+            json!({"format":"png"}),
+            json!({"format":"png","clip":{"x":0,"y":0,"width":20,"height":10,"scale":1.0}}),
+        ] {
+            let connection =
+                TestConnection::new([("Page.captureScreenshot", json!({ "data": png }))]);
+            let session = ProtocolSession::root(connection.clone());
+            let shot = capture_unscaled(&session, params.clone()).await?;
+            assert_eq!(shot.data, png);
+            assert_eq!(connection.calls()?[0].params, params);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resized_webp_request_comes_back_as_png() -> Result<(), Box<dyn std::error::Error>> {
+        let connection = TestConnection::new([
+            ("Runtime.evaluate", json!({ "result": { "value": true } })),
+            (
+                "Page.captureScreenshot",
+                json!({ "data": super::test_png_base64(40, 20) }),
+            ),
+            ("Runtime.evaluate", json!({ "result": { "value": true } })),
+        ]);
+        let session = ProtocolSession::root(connection.clone());
+        let options = ScreenshotCaptureOptions {
+            format: Some(ScreenshotFormat::Webp),
+            clip: Some(Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 20.0,
+                height: 10.0,
+                scale: 0.5,
+            }),
+            ..Default::default()
+        };
+        let result = capture_plain_screenshot(&session, &options).await?;
+        assert_eq!(result.mime_type, "image/png");
+        let sent = connection
+            .calls()?
+            .into_iter()
+            .find(|call| call.method == "Page.captureScreenshot")
+            .ok_or("no capture")?;
+        assert_eq!(sent.params["format"], "png");
+        assert_eq!(sent.params["clip"]["scale"], json!(1.0));
         Ok(())
     }
 }
