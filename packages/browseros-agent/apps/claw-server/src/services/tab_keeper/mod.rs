@@ -23,11 +23,14 @@ use self::{
     store::{SnapshotStore, WriteOutcome},
 };
 use super::browser::{BrowserService, extension_worker};
-use crate::{config::TabKeeperMode, db::tab_snapshots::TabSnapshotsRepository};
+use crate::{
+    config::TabKeeperMode,
+    db::{session_tabs::SessionTabLedger, tab_snapshots::TabSnapshotsRepository},
+};
 use browseros_core::BrowserSession;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -97,14 +100,19 @@ pub struct TabKeeper {
     stats: Stats,
     restores: Mutex<Vec<RestoreRecord>>,
     commit_timing: Mutex<commit::CommitTiming>,
-    /// The agent window of each profile, by profile key (see `agent`).
-    agent_windows: Mutex<BTreeMap<String, i64>>,
+    /// The windows the server made for agents in this browser run (see `agent`).
+    agent: Arc<agent::AgentSet>,
     /// When an agent window was first seen without agent tabs, by window id.
     empty_since: Mutex<BTreeMap<i64, i64>>,
     /// How many of their own windows each profile had at the last look.
     user_counts: Mutex<BTreeMap<String, usize>>,
     /// When the browser this server belongs to started; window ids only mean something within it.
-    browser_instance: Mutex<Option<i64>>,
+    browser_instance: Arc<Mutex<Option<i64>>>,
+    // neo-local
+    /// One agent window is made at a time.
+    agent_window_lock: tokio::sync::Mutex<()>,
+    /// Which tabs an agent session owns, for lazy start.
+    session_tabs: std::sync::OnceLock<Arc<SessionTabLedger>>,
     cancel: std::sync::OnceLock<CancellationToken>,
 }
 
@@ -112,20 +120,32 @@ impl TabKeeper {
     /// `mode` is the effective mode: callers pass `Off` for a hosted server.
     #[must_use]
     pub fn new(mode: TabKeeperMode, repo: TabSnapshotsRepository) -> Arc<Self> {
+        let store = SnapshotStore::new(repo);
+        let browser_instance: Arc<Mutex<Option<i64>>> = Arc::default();
         Arc::new(Self {
             mode,
             bridge: ExtensionTabs::new(),
-            store: SnapshotStore::new(repo),
+            agent: Arc::new(agent::AgentSet::new(
+                store.clone(),
+                browser_instance.clone(),
+            )),
+            store,
             frozen: AtomicBool::new(false),
             stats: Stats::default(),
             restores: Mutex::default(),
             commit_timing: Mutex::default(),
-            agent_windows: Mutex::default(),
             empty_since: Mutex::default(),
             user_counts: Mutex::default(),
-            browser_instance: Mutex::default(),
+            browser_instance,
+            agent_window_lock: tokio::sync::Mutex::new(()),
+            session_tabs: std::sync::OnceLock::new(),
             cancel: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Lets lazy start see which tabs an agent session owns.
+    pub fn set_session_tabs(&self, ledger: Arc<SessionTabLedger>) {
+        let _ = self.session_tabs.set(ledger);
     }
 
     #[must_use]
@@ -284,10 +304,12 @@ impl TabKeeper {
         session: &Arc<BrowserSession>,
         cancel: &CancellationToken,
     ) {
-        let browser_start = startup::is_browser_start(
-            startup::parent_start_ms().await,
-            crate::clock::now_epoch_ms(),
-        );
+        let parent_start = startup::parent_start_ms().await;
+        let now_ms = crate::clock::now_epoch_ms();
+        let browser_start = startup::is_browser_start(parent_start, now_ms);
+        // neo-local: window ids only mean something within one browser run, which the browser's
+        // start time (rounded to 10 s) names.
+        self.note_browser_start(parent_start);
         // Dropping the guard unfreezes, so an early return or a panic cannot leave writes frozen.
         let _unfreeze = if browser_start {
             self.freeze_writes(true).await;
@@ -304,13 +326,24 @@ impl TabKeeper {
             startup::run_check(self, session, cancel).await;
             if !cancel.is_cancelled() {
                 // The set is kept in its own task, so it survives this function.
+                // neo-local: the windows count from the browser's start, not from now.
+                let since_start_ms = parent_start.map_or(0, |start| now_ms - start).max(0);
                 tokio::spawn(lazy::run(
                     self.clone(),
                     session.clone(),
                     cancel.child_token(),
+                    since_start_ms,
                 ));
             }
         }
+    }
+
+    /// Names the browser run by its parent's start time, rounded to 10 s.
+    pub(super) fn note_browser_start(&self, parent_start_ms: Option<i64>) {
+        *self
+            .browser_instance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = parent_start_ms.map(|s| s / 10_000 * 10_000);
     }
 
     /// Remembers a restore for the duplicate guard.
@@ -319,6 +352,14 @@ impl TabKeeper {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(record);
+    }
+
+    #[cfg(test)]
+    fn restores_for_test(&self) -> Vec<RestoreRecord> {
+        self.restores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Closes the server's copy of a restored window when the browser restored the same one.
@@ -377,10 +418,24 @@ impl TabKeeper {
         }
         // The person reopening a profile they had closed brings their windows back, before the
         // new, nearly empty state replaces the stored one.
-        for profile in self.track_user_windows(session).await {
+        let Some((reopened, mut user_windows)) = self.observe_user_windows(session).await else {
+            tracing::debug!("tab keeper: could not read windows");
+            return;
+        };
+        for profile in &reopened {
             tracing::info!(profile, "tab keeper: the profile was reopened");
-            self.handle_reopen(session, &profile).await;
+            self.handle_reopen(session, profile).await;
         }
+        if !reopened.is_empty() {
+            // The restore made windows of the person's own.
+            let Ok(live) = snapshot::live_windows(session).await else {
+                return;
+            };
+            user_windows = self.user_window_ids(session, &live).await;
+        }
+        // Agent tabs in the person's windows are left out of what is saved.
+        let agent_groups = agent::agent_group_ids(session).await;
+        let agent_windows = self.agent_window_ids();
         let snaps = match snapshot::collect(session).await {
             Ok(snaps) => snaps,
             Err(error) => {
@@ -389,7 +444,31 @@ impl TabKeeper {
                 return;
             }
         };
-        for snap in snaps {
+        for mut snap in snaps {
+            // neo-local: only the person's windows are saved. An agent window in a profile the
+            // person closed must not replace what they had open.
+            // A profile the person has no window in is saved as it was; the agent's window must
+            // not replace it. With the person's windows open, tabs outside the agent groups that
+            // sit in an agent window go in too: the person may have opened them.
+            let has_user_window = snap
+                .windows
+                .iter()
+                .any(|w| user_windows.contains(&w.window_id));
+            snap.windows.retain(|w| {
+                user_windows.contains(&w.window_id)
+                    || (has_user_window && agent_windows.contains(&w.window_id))
+            });
+            agent::drop_agent_groups(&mut snap, &agent_groups);
+            for window in &mut snap.windows {
+                if agent_windows.contains(&window.window_id) {
+                    window.focused = false;
+                    window.tabs.retain(|t| logic::norm_url(&t.url).is_some());
+                }
+            }
+            snap.windows.retain(|w| !w.tabs.is_empty());
+            if snap.windows.is_empty() {
+                continue;
+            }
             // Checked again per profile: a freeze can arrive while we write.
             if self.writes_frozen() {
                 return;
@@ -432,7 +511,9 @@ impl TabKeeper {
             .meta_flag(IMPORT_META_KEY)
             .await
             .map_err(|e| e.to_string())?;
-        if done || !self.store.is_empty().await.map_err(|e| e.to_string())? {
+        // neo-local: only the flag gates the import. A snapshot the server wrote meanwhile (the
+        // worker was asleep on an earlier start) must not stop the old history from coming across.
+        if done {
             return Ok(0);
         }
         // A sleeping worker is not listed. Look again a few times in case it wakes.
@@ -476,18 +557,42 @@ impl TabKeeper {
                 Err(error) => return Err(error.to_string()),
             };
             let (current, history) = parse_extension_storage(&storage, &key, &name);
-            // Oldest first, so the newest entry gets the highest id.
+            let have: BTreeSet<i64> = self
+                .store
+                .history(&key)
+                .await
+                .map_err(|e| e.to_string())?
+                .iter()
+                .map(|h| h.snap.taken_at_ms)
+                .collect();
+            let mut took = false;
+            // Oldest first, so the newest entry gets the highest id. An entry already stored
+            // (an import that stopped half way) is not added twice.
             for entry in history.iter().rev() {
+                if have.contains(&entry.taken_at_ms) {
+                    continue;
+                }
                 self.store
                     .add_history(&key, entry)
                     .await
                     .map_err(|e| e.to_string())?;
+                took = true;
             }
-            if let Some(current) = current {
+            // The server's own current snapshot is newer than the extension's: keep it.
+            let has_current = self
+                .store
+                .current(&key)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some();
+            if let (Some(current), false) = (current, has_current) {
                 self.store
                     .write_current(&key, &current)
                     .await
                     .map_err(|e| e.to_string())?;
+                took = true;
+            }
+            if took {
                 imported += 1;
             }
         }
@@ -566,7 +671,7 @@ fn parse_extension_storage(
 mod tests {
     use super::bridge::mock::MockCdp;
     use super::*;
-    use crate::db::Database;
+    use crate::db::{Database, session_tabs::SessionTabLedger};
     use tempfile::tempdir;
 
     async fn keeper(dir: &std::path::Path, mode: TabKeeperMode) -> anyhow::Result<Arc<TabKeeper>> {
@@ -670,6 +775,117 @@ mod tests {
         Ok(())
     }
 
+    // neo-local
+    fn old_storage() -> Value {
+        json!({
+            "current": {"ts": 10, "windows":[{"focused":true,"tabs":[
+                {"url":"https://old.com/","title":"A","pinned":false,"groupKey":null}],"groups":[]}]},
+            "history": [{"ts": 9, "windows":[{"focused":false,"tabs":[
+                {"url":"https://older.com/","title":"","pinned":false,"groupKey":null}],"groups":[]}]}]
+        })
+    }
+
+    fn old_worker_mock() -> Arc<MockCdp> {
+        let cdp = MockCdp::new(
+            vec![json!({"type":"service_worker","targetId":"old-w",
+                "url":format!("chrome-extension://{OLD_EXTENSION_ID}/sw.js"),
+                "browserContextId":"c1"})],
+            old_storage(),
+        );
+        cdp.set_reply(
+            "Browser.getProfiles",
+            json!({"profiles":[{"browserProfileId":"Default","name":"Work","browserContextId":"c1"}]}),
+        );
+        cdp
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn an_import_retry_adds_history_but_keeps_the_servers_own_current() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::Shadow).await?;
+        // An earlier start found no worker; the server has written its own snapshot since.
+        let own = ProfileSnapshot {
+            profile_key: "Default".into(),
+            profile_name: "Work".into(),
+            taken_at_ms: 50,
+            windows: vec![snapshot::WinSnap {
+                tabs: vec![snapshot::TabSnap {
+                    url: "https://own.com/".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        keeper.store().write_current("Default", &own).await?;
+        let cdp = old_worker_mock();
+        let session = cdp.session();
+        keeper.import_from_extension(&session).await;
+        let current = keeper.store().current("Default").await?.expect("current");
+        assert_eq!(current.snap.windows[0].tabs[0].url, "https://own.com/");
+        let history = keeper.store().history("Default").await?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].snap.windows[0].tabs[0].url, "https://older.com/");
+        // Done: a second start does not read the worker or add the entry again.
+        let before = cdp.methods().len();
+        keeper.import_from_extension(&session).await;
+        assert_eq!(cdp.methods().len(), before);
+        assert_eq!(keeper.store().history("Default").await?.len(), 1);
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn an_import_that_stopped_half_way_does_not_duplicate_history() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::Shadow).await?;
+        // The history entry came across, the flag was never set.
+        let (_, history) = parse_extension_storage(&old_storage(), "Default", "Work");
+        keeper.store().add_history("Default", &history[0]).await?;
+        let cdp = old_worker_mock();
+        keeper.import_from_extension(&cdp.session()).await;
+        assert_eq!(keeper.store().history("Default").await?.len(), 1);
+        assert!(keeper.store().current("Default").await?.is_some());
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn the_browser_run_is_named_at_the_first_connection_start() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::Shadow).await?;
+        assert_eq!(
+            *keeper
+                .browser_instance
+                .lock()
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            None
+        );
+        keeper.note_browser_start(Some(1_700_000_004_321));
+        assert_eq!(
+            *keeper
+                .browser_instance
+                .lock()
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            Some(1_700_000_000_000)
+        );
+        // And the first connection sets it from the real parent process.
+        let fresh = self::keeper(dir.path(), TabKeeperMode::Shadow).await?;
+        let cdp = old_worker_mock();
+        // Cancelled up front, so a start that looks like a browser start does not wait 25 s.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        fresh.first_connection(&cdp.session(), &cancelled).await;
+        let instance = *fresh
+            .browser_instance
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(instance.is_some_and(|i| i % 10_000 == 0), "{instance:?}");
+        Ok(())
+    }
+
     const MUTATING: [&str; 7] = [
         "Browser.createWindow",
         "Browser.createTab",
@@ -705,6 +921,16 @@ mod tests {
         dir: &std::path::Path,
         mode: TabKeeperMode,
     ) -> anyhow::Result<(Arc<TabKeeper>, Arc<MockCdp>)> {
+        crashed_keeper_with(dir, mode, true).await
+    }
+
+    /// `ntp_window`: the browser came back with one new-tab window (the profile is open).
+    /// Without it the profile has no window at all (the person had closed it).
+    async fn crashed_keeper_with(
+        dir: &std::path::Path,
+        mode: TabKeeperMode,
+        ntp_window: bool,
+    ) -> anyhow::Result<(Arc<TabKeeper>, Arc<MockCdp>)> {
         let keeper = keeper(dir, mode).await?;
         let stored = ProfileSnapshot {
             profile_key: "Default".into(),
@@ -712,6 +938,7 @@ mod tests {
             taken_at_ms: 1,
             live_context_id: None,
             windows: vec![snapshot::WinSnap {
+                window_id: 0,
                 focused: true,
                 tabs: vec![snapshot::TabSnap {
                     url: "https://a.com/".into(),
@@ -721,7 +948,8 @@ mod tests {
             }],
         };
         keeper.store().write_current("Default", &stored).await?;
-        // After the crash the browser has no tabs at all; the tab list also serves the lazy scan.
+        // After the crash the browser has a new-tab window, or none; the tab list also serves the
+        // lazy scan.
         let cdp = MockCdp::new(
             vec![claw_worker()],
             json!([
@@ -729,8 +957,24 @@ mod tests {
                  "active":false,"pinned":false,"url":"https://x.com/","groupId":-1}
             ]),
         );
-        cdp.set_reply("Browser.getTabs", json!({"tabs":[]}));
-        cdp.set_reply("Browser.getWindows", json!({"windows":[]}));
+        if ntp_window {
+            cdp.set_reply(
+                "Browser.getTabs",
+                json!({"tabs":[{"tabId":70,"url":"chrome://newtab/","windowId":7,"index":0,
+                    "isActive":true,"browserContextId":"ctx","browserProfileId":"Default"}]}),
+            );
+            cdp.set_reply(
+                "Browser.getWindows",
+                json!({"windows":[{"windowId":7,"windowType":"normal","isActive":true}]}),
+            );
+            cdp.set_sequence(
+                "Browser.getTabInfo",
+                vec![json!({"tab":{"url":"chrome://newtab/"}})],
+            );
+        } else {
+            cdp.set_reply("Browser.getTabs", json!({"tabs":[]}));
+            cdp.set_reply("Browser.getWindows", json!({"windows":[]}));
+        }
         cdp.set_reply(
             "Browser.getProfiles",
             json!({"profiles":[{"browserProfileId":"Default","name":"Default","browserContextId":"ctx"}]}),
@@ -749,6 +993,7 @@ mod tests {
         let timing = lazy::Timing {
             window_ms: 200,
             scan: Duration::from_millis(40),
+            since_start_ms: 0,
         };
         lazy::run_with(
             keeper.clone(),
@@ -775,10 +1020,18 @@ mod tests {
         startup::check(&keeper, &session)
             .await
             .map_err(anyhow::Error::msg)?;
+        // neo-local: the lone new-tab window may be the person's own; it is left alone and the
+        // saved window opens as a new one.
         assert_eq!(cdp.calls_of(&["Browser.createWindow"]).len(), 1);
+        assert!(
+            cdp.calls_of(&["Browser.closeTab"])
+                .iter()
+                .all(|c| c.1["tabId"] != 70)
+        );
         let timing = lazy::Timing {
             window_ms: 100,
             scan: Duration::from_millis(40),
+            since_start_ms: 0,
         };
         lazy::run_with(
             keeper.clone(),
@@ -792,6 +1045,187 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("chrome.tabs.discard(1)"))
         );
+        Ok(())
+    }
+
+    fn ext_tab(id: i64, group: i64) -> Value {
+        json!({"id":id,"discarded":false,"lastAccessed":null,"audible":false,
+            "autoDiscardable":true,"active":false,"pinned":false,
+            "url":format!("https://t{id}.com/"),"groupId":group})
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn lazy_start_leaves_agent_group_tabs_and_agent_owned_tabs_alone() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(dir.path().join("browserclaw.sqlite")).await?;
+        let keeper = TabKeeper::new(TabKeeperMode::On, TabSnapshotsRepository::new(db.clone()));
+        let ledger = Arc::new(SessionTabLedger::new(db));
+        ledger.enqueue_claim_tab_for_session(3, None, "s".into(), "a".into(), 1);
+        ledger.drain_writes().await;
+        keeper.set_session_tabs(ledger);
+        // Tab 1 is in an agent group, tab 3 is owned by a session, tab 2 is the person's.
+        let cdp = MockCdp::new(
+            vec![claw_worker()],
+            json!([ext_tab(1, 5), ext_tab(2, -1), ext_tab(3, -1)]),
+        );
+        cdp.set_reply(
+            "Browser.getTabGroups",
+            json!({"groups":[{"groupId":"251EA38E3DADA90817518181D96716BE","title":"claude/x","tabIds":[1]}]}),
+        );
+        let timing = lazy::Timing {
+            window_ms: 100,
+            scan: Duration::from_millis(40),
+            since_start_ms: 0,
+        };
+        lazy::run_with(keeper, cdp.session(), CancellationToken::new(), timing).await;
+        let discards: Vec<String> = mutations(&cdp);
+        assert!(
+            discards
+                .iter()
+                .any(|m| m.contains("chrome.tabs.discard(2)")),
+            "{discards:?}"
+        );
+        assert!(
+            !discards
+                .iter()
+                .any(|m| m.contains("chrome.tabs.discard(1)")),
+            "{discards:?}"
+        );
+        assert!(
+            !discards
+                .iter()
+                .any(|m| m.contains("chrome.tabs.discard(3)")),
+            "{discards:?}"
+        );
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn lazy_start_windows_count_from_the_browser_start() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::On).await?;
+        let cdp = MockCdp::new(vec![claw_worker()], json!([ext_tab(2, -1)]));
+        // The startup check took 16 s: the tab is older than the 15 s a tab may join in.
+        let late = lazy::Timing {
+            window_ms: 100_000,
+            scan: Duration::from_millis(20),
+            since_start_ms: 16_000,
+        };
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            stop.cancel();
+        });
+        lazy::run_with(keeper.clone(), cdp.session(), cancel, late).await;
+        assert!(
+            cdp.expressions()
+                .iter()
+                .any(|e| e.contains("chrome.tabs.query")),
+            "lazy start was still running"
+        );
+        assert!(
+            mutations(&cdp).is_empty(),
+            "a tab that came after 15 s joined the set"
+        );
+        // Past the 90 s window, from the browser start: nothing runs.
+        let over = lazy::Timing {
+            window_ms: 90_000,
+            scan: Duration::from_millis(20),
+            since_start_ms: 95_000,
+        };
+        let quiet = MockCdp::new(vec![claw_worker()], json!([ext_tab(2, -1)]));
+        lazy::run_with(keeper, quiet.session(), CancellationToken::new(), over).await;
+        assert!(quiet.methods().is_empty());
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn shadow_mode_snapshot_sweep_and_duplicate_guard_change_nothing() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::Shadow).await?;
+        let cdp = MockCdp::new(vec![claw_worker()], json!(true));
+        let tab = |id: i64, window: i64, url: &str| {
+            json!({"tabId":id,"url":url,"windowId":window,"index":0,"isActive":true,
+                "browserContextId":"ctx","browserProfileId":"Default"})
+        };
+        cdp.set_reply(
+            "Browser.getTabs",
+            json!({"tabs":[tab(1, 1, "https://a.com/"), tab(2, 5, "chrome://newtab/"),
+                tab(3, 9, "https://a.com/")]}),
+        );
+        cdp.set_reply(
+            "Browser.getWindows",
+            json!({"windows":[{"windowId":1,"windowType":"normal","isActive":true},
+                {"windowId":5,"windowType":"normal"},{"windowId":9,"windowType":"normal"}]}),
+        );
+        // An agent window that has been empty for ever, and a restore with a browser copy of it.
+        keeper.mark_agent_window(5);
+        keeper
+            .empty_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(5, 0);
+        keeper.record_restore(RestoreRecord {
+            profile: "Default".into(),
+            at_ms: crate::clock::now_epoch_ms(),
+            windows: vec![restore::RestoredWindow {
+                window_id: 1,
+                urls: vec!["https://a.com/".into()],
+                reused: false,
+            }],
+            known_window_ids: BTreeSet::new(),
+        });
+        let session = cdp.session();
+        keeper.snapshot_once(&session).await;
+        keeper.run_duplicate_guard(&session).await;
+        keeper.sweep_agent_windows(&session).await;
+        assert_eq!(mutations(&cdp), Vec::<String>::new());
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn a_profile_the_person_closed_is_not_restored_at_browser_start() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (keeper, cdp) = crashed_keeper_with(dir.path(), TabKeeperMode::On, false).await?;
+        let session = cdp.session();
+        startup::check(&keeper, &session)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(mutations(&cdp), Vec::<String>::new());
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn an_agent_window_alone_does_not_make_the_startup_check_restore() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (keeper, cdp) = crashed_keeper_with(dir.path(), TabKeeperMode::On, false).await?;
+        let session = cdp.session();
+        let agent = keeper
+            .agent_window(&session, "ctx")
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let before = cdp.calls_of(&["Browser.createWindow"]).len();
+        cdp.set_reply(
+            "Browser.getTabs",
+            json!({"tabs":[{"tabId":80,"url":"chrome://newtab/","windowId":agent,"index":0,
+                "isActive":true,"browserContextId":"ctx","browserProfileId":"Default"}]}),
+        );
+        cdp.set_reply(
+            "Browser.getWindows",
+            json!({"windows":[{"windowId":agent,"windowType":"normal","isActive":false}]}),
+        );
+        startup::check(&keeper, &session)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(cdp.calls_of(&["Browser.createWindow"]).len(), before);
+        assert!(cdp.calls_of(&["Browser.createTab"]).is_empty());
+        assert!(cdp.calls_of(&["Browser.closeTab"]).is_empty());
         Ok(())
     }
 

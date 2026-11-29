@@ -301,6 +301,65 @@ fn take_sse_event(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
     Some(event)
 }
 
+// neo-local
+#[tokio::test]
+async fn http_tab_keeper_posts_are_refused_unless_the_mode_is_on() -> anyhow::Result<()> {
+    // The desktop default is shadow, which changes nothing in the browser.
+    let app = test_app().await?;
+    let (status, body) = request_json(
+        &app.router,
+        "POST",
+        "/api/v1/tab-keeper/unload-others",
+        Some(json!({"windowId": 1})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "tab_keeper_not_on");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("shadow"))
+    );
+    let (status, body) = request_json(
+        &app.router,
+        "POST",
+        "/api/v1/tab-keeper/snapshots/1/restore",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "tab_keeper_not_on");
+    // Reading stays open, and says which mode it is.
+    let (status, body) = request_json(&app.router, "GET", "/api/v1/tab-keeper/state", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["mode"], "shadow");
+    Ok(())
+}
+
+// neo-local
+#[tokio::test]
+async fn http_tab_keeper_page_cannot_be_framed() -> anyhow::Result<()> {
+    let app = test_app().await?;
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/tab-keeper")
+                .header(header::HOST, "localhost")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_SECURITY_POLICY],
+        "frame-ancestors 'none'"
+    );
+    assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+    Ok(())
+}
+
 #[tokio::test]
 async fn health_survives_cdp_down_and_says_the_link_is_down() -> anyhow::Result<()> {
     let app = test_app().await?;

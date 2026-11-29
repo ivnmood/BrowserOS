@@ -83,21 +83,24 @@ pub async fn owner(
         )
         .into_response()
     };
-    let Some(tab_id) = state
-        .help
-        .open_request(&help_request_id)
-        .await
-        .and_then(|entry| entry.browser_tab_id())
-    else {
+    let Some(entry) = state.help.open_request(&help_request_id).await else {
         return not_found();
     };
+    let Some(tab_id) = entry.browser_tab_id() else {
+        return not_found();
+    };
+    // neo-local: a continuation raises no new alert.
+    let continuation = entry.is_continuation();
     let Some(browser) = state.browser.session().await else {
         return not_found();
     };
     match tab_context(&browser, tab_id).await {
-        Ok(Some(context)) => {
-            Json(json!({"browserTabId": tab_id, "browserContextId": context})).into_response()
-        }
+        Ok(Some(context)) => Json(json!({
+            "browserTabId": tab_id,
+            "browserContextId": context,
+            "continuation": continuation,
+        }))
+        .into_response(),
         _ => not_found(),
     }
 }
@@ -162,13 +165,24 @@ pub async fn clear_non_owner(
     request_id: &str,
     owner_context: &str,
 ) -> usize {
+    clear_in_workers(browser, request_id, Some(owner_context)).await
+}
+
+// neo-local: `owner_context` None clears in every worker, the owner included. A continuation
+// shows nothing, so a notification for it comes from a worker that missed the wrapper.
+async fn clear_in_workers(
+    browser: &Arc<BrowserSession>,
+    request_id: &str,
+    owner_context: Option<&str>,
+) -> usize {
     let Ok(workers) = extension_worker::list_workers(browser, EXTENSION_ID).await else {
         return 0;
     };
     // Never clear when no worker belongs to the owner: the contexts may not be comparable.
-    if !workers
-        .iter()
-        .any(|w| w.browser_context_id.as_deref() == Some(owner_context))
+    if let Some(owner_context) = owner_context
+        && !workers
+            .iter()
+            .any(|w| w.browser_context_id.as_deref() == Some(owner_context))
     {
         tracing::info!(
             request_id,
@@ -185,9 +199,10 @@ pub async fn clear_non_owner(
         browser_context_id,
     } in workers
     {
-        if browser_context_id
-            .as_deref()
-            .is_none_or(|c| c == owner_context)
+        if let Some(owner_context) = owner_context
+            && browser_context_id
+                .as_deref()
+                .is_none_or(|c| c == owner_context)
         {
             continue;
         }
@@ -209,13 +224,26 @@ pub async fn clear_non_owner(
     cleared
 }
 
+/// Clears a request's stray notification: outside the owner's context, or everywhere for a
+/// continuation.
+async fn clear_request(
+    session: &Arc<BrowserSession>,
+    request_id: &str,
+    tab_id: i64,
+    continuation: bool,
+) {
+    if continuation {
+        clear_in_workers(session, request_id, None).await;
+    } else if let Ok(Some(context)) = tab_context(session, tab_id).await {
+        clear_non_owner(session, request_id, &context).await;
+    }
+}
+
 /// Runs the fallback clear for every open help request.
 async fn clear_open_requests(session: &Arc<BrowserSession>, help: &HelpRegistry) {
-    for (request_id, tab_id) in help.open_requests().await {
+    for (request_id, tab_id, continuation) in help.open_requests().await {
         let Some(tab_id) = tab_id else { continue };
-        if let Ok(Some(context)) = tab_context(session, tab_id).await {
-            clear_non_owner(session, &request_id, &context).await;
-        }
+        clear_request(session, &request_id, tab_id, continuation).await;
     }
 }
 
@@ -307,9 +335,13 @@ async fn run_session(
                     return;
                 }
                 changes.borrow_and_update();
+                // neo-local: a replaced request's notification stays up in the owner profile.
+                for id in help.take_superseded() {
+                    clear_in_workers(session, &id, None).await;
+                }
                 let open = help.open_requests().await;
-                seen.retain(|id| open.iter().any(|(open_id, _)| open_id == id));
-                for (request_id, tab_id) in open {
+                seen.retain(|id| open.iter().any(|(open_id, _, _)| open_id == id));
+                for (request_id, tab_id, continuation) in open {
                     let Some(tab_id) = tab_id else { continue };
                     if !seen.insert(request_id.clone()) {
                         continue;
@@ -321,9 +353,7 @@ async fn run_session(
                             () = cancel.cancelled() => return,
                             () = tokio::time::sleep(FALLBACK_DELAY) => {}
                         }
-                        if let Ok(Some(context)) = tab_context(&session, tab_id).await {
-                            clear_non_owner(&session, &request_id, &context).await;
-                        }
+                        clear_request(&session, &request_id, tab_id, continuation).await;
                     });
                 }
             }
@@ -488,6 +518,17 @@ mod tests {
         assert!(evals[0].1.contains("notifications.clear(\"help-1\""));
     }
 
+    // neo-local
+    #[tokio::test]
+    async fn help_notify_fallback_clears_a_continuation_in_every_worker() {
+        let fixture = Fixture::new();
+        let browser = fixture.browser();
+        assert_eq!(clear_in_workers(&browser, "help-2", None).await, 2);
+        let sessions: Vec<_> = fixture.evals().into_iter().map(|(s, _)| s).collect();
+        assert!(sessions.contains(&"s-wa".to_string()));
+        assert!(sessions.contains(&"s-wb".to_string()));
+    }
+
     #[tokio::test]
     async fn help_notify_fallback_skips_when_no_worker_matches_owner() {
         let fixture = Fixture::new();
@@ -559,6 +600,43 @@ mod tests {
             .status())
     }
 
+    // neo-local
+    #[tokio::test]
+    async fn help_notify_owner_endpoint_reports_a_continuation() -> anyhow::Result<()> {
+        let fixture = Fixture::new();
+        let (state, router, _dir) = app(&fixture).await?;
+        let session = SessionId::new("s1".to_string());
+        let open = |id: &str| HelpOpenParams {
+            request_id: id.into(),
+            reason: "stuck".into(),
+            details: Some("solve".into()),
+            resume_hint: None,
+            kind: None,
+            browser_tab_id: Some(7),
+            url: None,
+            title: None,
+        };
+        state.help.open(&session, open("help-1")).await;
+        state.help.resolve(&session, None).await;
+        state.help.open(&session, open("help-2")).await;
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/neo-local/help-owner/help-2")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes)?["continuation"],
+            true
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn help_notify_owner_endpoint() -> anyhow::Result<()> {
         let fixture = Fixture::new();
@@ -593,7 +671,7 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes)?,
-            json!({"browserTabId":7,"browserContextId":"ctx-a"})
+            json!({"browserTabId":7,"browserContextId":"ctx-a","continuation":false})
         );
         let ext = format!("chrome-extension://{EXTENSION_ID}");
         assert_eq!(get(&router, uri, Some(&ext)).await?, StatusCode::OK);

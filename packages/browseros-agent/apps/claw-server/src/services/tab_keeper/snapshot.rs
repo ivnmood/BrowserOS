@@ -27,6 +27,9 @@ pub struct ProfileSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct WinSnap {
+    // neo-local: the browser's window id while the browser runs. Set by `build`, never stored.
+    #[serde(skip)]
+    pub window_id: i64,
     #[serde(default)]
     pub focused: bool,
     #[serde(default)]
@@ -141,18 +144,18 @@ pub fn build(
     for ((profile, window_id), mut window_tabs) in by_window {
         window_tabs.sort_by_key(|t| t["index"].as_i64().unwrap_or(i64::MAX));
         let mut win = WinSnap {
+            window_id,
             focused: normal[&window_id]["isActive"].as_bool().unwrap_or(false),
             ..WinSnap::default()
         };
         for tab in &window_tabs {
             win.tabs.push(TabSnap {
-                url: tab["url"].as_str().unwrap_or_default().to_string(),
+                // neo-local: a page the old extension parked is its real page.
+                url: super::logic::unwrap_parked(tab["url"].as_str().unwrap_or_default()),
                 title: tab["title"].as_str().unwrap_or_default().to_string(),
                 pinned: tab["isPinned"].as_bool().unwrap_or(false),
-                group_key: tab["groupId"]
-                    .as_i64()
-                    .filter(|g| *g >= 0)
-                    .map(|g| g.to_string()),
+                // neo-local: group ids are 32-hex strings; a tab in no group has none.
+                group_key: text(&tab["groupId"]),
             });
         }
         win.groups = group_list
@@ -160,7 +163,7 @@ pub fn build(
             .filter(|g| g["windowId"].as_i64() == Some(window_id))
             .filter_map(|g| {
                 Some(GroupSnap {
-                    key: g["groupId"].as_i64()?.to_string(),
+                    key: text(&g["groupId"])?,
                     title: g["title"].as_str().unwrap_or_default().to_string(),
                     color: g["color"].as_str().unwrap_or("grey").to_string(),
                     collapsed: g["collapsed"].as_bool().unwrap_or(false),
@@ -192,7 +195,8 @@ pub struct LiveTab {
     pub url: String,
     pub active: bool,
     pub pinned: bool,
-    pub group_id: Option<i64>,
+    // neo-local: an opaque string id, as the browser names groups.
+    pub group_id: Option<String>,
 }
 
 /// A normal window with its tabs in order.
@@ -300,10 +304,11 @@ pub fn build_live(tabs: &Value, windows: &Value, profiles: &Value) -> Vec<LiveWi
                     Some(LiveTab {
                         tab_id: t["tabId"].as_i64()?,
                         window_id,
-                        url: t["url"].as_str().unwrap_or_default().to_string(),
+                        // neo-local
+                        url: super::logic::unwrap_parked(t["url"].as_str().unwrap_or_default()),
                         active: t["isActive"].as_bool().unwrap_or(false),
                         pinned: t["isPinned"].as_bool().unwrap_or(false),
-                        group_id: t["groupId"].as_i64().filter(|g| *g >= 0),
+                        group_id: text(&t["groupId"]),
                     })
                 })
                 .collect(),
@@ -320,10 +325,10 @@ mod tests {
     fn builds_one_snapshot_per_profile_from_the_raw_replies() {
         let tabs = json!({"tabs":[
             {"tabId":1,"url":"https://b.com/","title":"B","isActive":false,"isPinned":false,
-             "windowId":10,"index":1,"browserContextId":"c1","browserProfileId":"Default","groupId":5},
+             "windowId":10,"index":1,"browserContextId":"c1","browserProfileId":"Default","groupId":"251EA38E3DADA90817518181D96716BE"},
             {"tabId":2,"url":"https://a.com/","title":"A","isActive":true,"isPinned":true,
              "windowId":10,"index":0,"browserContextId":"c1","liveBrowserContextId":"live1",
-             "browserProfileId":"Default","groupId":-1},
+             "browserProfileId":"Default"},
             {"tabId":3,"url":"chrome://newtab/","title":"","isActive":true,"isPinned":false,
              "windowId":20,"index":0,"browserContextId":"c2","browserProfileId":"Profile 1"},
             {"tabId":4,"url":"https://popup.com/","isActive":true,"isPinned":false,
@@ -335,8 +340,8 @@ mod tests {
             {"windowId":30,"windowType":"popup","isActive":false}
         ]});
         let groups = json!({"groups":[
-            {"groupId":5,"windowId":10,"title":"claude/x","color":"blue","collapsed":true,"tabIds":[1]},
-            {"groupId":6,"windowId":20,"title":"other","color":"red","collapsed":false,"tabIds":[]}
+            {"groupId":"251EA38E3DADA90817518181D96716BE","windowId":10,"title":"claude/x","color":"blue","collapsed":true,"tabIds":[1]},
+            {"groupId":"B6C0FFEE00000000000000000000AAAA","windowId":20,"title":"other","color":"red","collapsed":false,"tabIds":[]}
         ]});
         let profiles = json!({"profiles":[
             {"browserProfileId":"Default","name":"Work","directory":"Default"},
@@ -354,12 +359,57 @@ mod tests {
         assert_eq!(win.tabs[0].url, "https://a.com/");
         assert!(win.tabs[0].pinned);
         assert_eq!(win.tabs[0].group_key, None);
-        assert_eq!(win.tabs[1].group_key.as_deref(), Some("5"));
+        assert_eq!(
+            win.tabs[1].group_key.as_deref(),
+            Some("251EA38E3DADA90817518181D96716BE")
+        );
         assert_eq!(win.groups.len(), 1);
         assert_eq!(win.groups[0].title, "claude/x");
         assert!(win.groups[0].collapsed);
         assert_eq!(snaps[1].profile_name, "Personal");
         assert_eq!(snaps[1].windows[0].tabs[0].url, "chrome://newtab/");
+    }
+
+    // neo-local
+    #[test]
+    fn a_window_with_groups_in_the_live_browser_shape_records_groups_and_group_keys() {
+        // As the browser answers: group ids are 32-hex strings, tab ids are integers.
+        let g = "251EA38E3DADA90817518181D96716BE";
+        let tabs = json!({"tabs":[
+            {"tabId":1672709137,"url":"https://a.com/","title":"A","isActive":true,"isPinned":false,
+             "windowId":7,"index":0,"browserContextId":"c1","browserProfileId":"Default"},
+            {"tabId":1672709138,"url":"https://b.com/","title":"B","isActive":false,"isPinned":false,
+             "windowId":7,"index":1,"browserContextId":"c1","browserProfileId":"Default","groupId":g},
+            {"tabId":1672709139,"url":"https://c.com/","title":"C","isActive":false,"isPinned":false,
+             "windowId":7,"index":2,"browserContextId":"c1","browserProfileId":"Default","groupId":g}]});
+        let windows = json!({"windows":[{"windowId":7,"windowType":"normal","isActive":true}]});
+        let groups = json!({"groups":[{"groupId":g,"windowId":7,"title":"claude/x","color":"blue",
+            "collapsed":false,"tabIds":[1672709138,1672709139]}]});
+        let snaps = build(&tabs, &windows, &groups, &Value::Null, 1);
+        let win = &snaps[0].windows[0];
+        assert_eq!(win.groups.len(), 1);
+        assert_eq!(win.groups[0].key, g);
+        assert_eq!(win.groups[0].title, "claude/x");
+        assert_eq!(win.tabs[0].group_key, None);
+        assert_eq!(win.tabs[1].group_key.as_deref(), Some(g));
+        assert_eq!(win.tabs[2].group_key.as_deref(), Some(g));
+        // The stored form keeps the string key, and a stored snapshot restores into the group.
+        let json = serde_json::to_string(&snaps[0]).expect("serialize");
+        let back: ProfileSnapshot = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back.windows[0].tabs[1].group_key.as_deref(), Some(g));
+    }
+
+    // neo-local
+    #[test]
+    fn parked_pages_of_the_old_extension_are_their_real_pages() {
+        let parked = "chrome-extension://poblmancknpdekkocnompjnnplinkkij/parked.html?u=https%3A%2F%2Fa.com%2F%3Fq%3D1&t=A";
+        let tabs = json!({"tabs":[{"tabId":1,"url":parked,"windowId":1,"index":0,
+            "isActive":true,"browserProfileId":"Default"}]});
+        let windows = json!({"windows":[{"windowId":1,"windowType":"normal"}]});
+        let snaps = build(&tabs, &windows, &Value::Null, &Value::Null, 1);
+        assert_eq!(snaps[0].windows[0].tabs[0].url, "https://a.com/?q=1");
+        let live = build_live(&tabs, &windows, &Value::Null);
+        assert_eq!(live[0].tabs[0].url, "https://a.com/?q=1");
     }
 
     #[test]
@@ -376,16 +426,20 @@ mod tests {
     fn live_windows_keep_ids_context_and_tab_order() {
         let tabs = json!({"tabs":[
             {"tabId":2,"url":"https://b.com/","isActive":false,"isPinned":false,"windowId":10,"index":1,
-             "browserContextId":"c1","browserProfileId":"Default","groupId":-1},
+             "browserContextId":"c1","browserProfileId":"Default"},
             {"tabId":1,"url":"https://a.com/","isActive":true,"isPinned":true,"windowId":10,"index":0,
-             "browserContextId":"c1","liveBrowserContextId":"live1","browserProfileId":"Default","groupId":4}]});
+             "browserContextId":"c1","liveBrowserContextId":"live1","browserProfileId":"Default","groupId":"251EA38E3DADA90817518181D96716BE"}]});
         let windows = json!({"windows":[{"windowId":10,"windowType":"normal","isActive":true},
             {"windowId":11,"windowType":"popup"}]});
         let live = build_live(&tabs, &windows, &Value::Null);
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].context_id.as_deref(), Some("live1"));
         assert_eq!(live[0].tabs[0].tab_id, 1);
-        assert_eq!(live[0].tabs[0].group_id, Some(4));
+        assert_eq!(
+            live[0].tabs[0].group_id.as_deref(),
+            Some("251EA38E3DADA90817518181D96716BE")
+        );
+        assert_eq!(live[0].tabs[1].group_id, None);
         let profiles =
             json!({"profiles":[{"browserProfileId":"Profile 1","browserContextId":"c9"}]});
         let contexts = profile_contexts(&live, &profiles);

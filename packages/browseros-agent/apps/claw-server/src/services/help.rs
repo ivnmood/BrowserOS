@@ -15,11 +15,13 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, Notify, watch};
+// neo-local: tokio time so tests can advance the series window.
+use tokio::time::Instant;
 
 /// What the agent said when it opened the request, plus the tab it was blocked on, captured at
 /// request time so takeover targets the exact page even if the agent has several tabs open.
@@ -43,6 +45,8 @@ pub enum HelpWaitOutcome {
     Waiting {
         elapsed_seconds: i64,
     },
+    // neo-local: a request on another page replaced this one; the agent waits on the new one.
+    Superseded,
     /// A hard cancel (cockpit Stop or session teardown): the request is discarded.
     Cancelled,
     /// This wait call was cancelled by the client (its own timeout or a disconnect). The request
@@ -51,17 +55,28 @@ pub enum HelpWaitOutcome {
     TimedOut,
 }
 
-pub struct HelpEntry {
-    request_id: String,
+// neo-local: what the cockpit shows; a continuation replaces it on the open request.
+struct EntryContent {
     reason: String,
     details: Option<String>,
     resume_hint: Option<String>,
     kind: Option<HelpRequestKind>,
-    browser_tab_id: Option<i64>,
     url: Option<String>,
     title: Option<String>,
-    requested_at_ms: i64,
-    created: Instant,
+}
+
+pub struct HelpEntry {
+    request_id: String,
+    content: StdMutex<EntryContent>,
+    // neo-local: captcha series bookkeeping, see `HelpRegistry::open`.
+    continuation: AtomicBool,
+    sequence: AtomicU32,
+    // neo-local: set when a request on another tab replaced this one.
+    superseded: AtomicBool,
+    browser_tab_id: Option<i64>,
+    requested_at_ms: AtomicI64,
+    // neo-local: reset by an in-place continuation, which gets the full wait again.
+    created: StdMutex<Instant>,
     resolved: AtomicBool,
     note: StdMutex<Option<String>>,
     notify: Notify,
@@ -77,6 +92,25 @@ impl HelpEntry {
     #[must_use]
     pub fn browser_tab_id(&self) -> Option<i64> {
         self.browser_tab_id
+    }
+
+    // neo-local: true when this request continues the user's previous help on the same tab.
+    #[must_use]
+    pub fn is_continuation(&self) -> bool {
+        self.continuation.load(Ordering::Acquire)
+    }
+
+    // neo-local: 1 for a fresh request, 2, 3, ... for each further check in a series.
+    #[must_use]
+    pub fn sequence(&self) -> u32 {
+        self.sequence.load(Ordering::Acquire)
+    }
+
+    // neo-local: time since the request was opened or last continued.
+    fn age(&self) -> Duration {
+        self.created
+            .lock()
+            .map_or(Duration::ZERO, |created| created.elapsed())
     }
 
     fn mark_resolved(&self, note: Option<String>) {
@@ -95,6 +129,10 @@ impl HelpEntry {
 pub struct HelpRegistry {
     max_wait: Duration,
     entries: Mutex<HashMap<SessionId, Arc<HelpEntry>>>,
+    // neo-local: when the person last resolved a request on a tab, and its sequence number.
+    last_resolved: StdMutex<HashMap<(SessionId, i64), (Instant, u32)>>,
+    // neo-local: ids of replaced requests whose notification still needs clearing.
+    superseded_ids: StdMutex<Vec<String>>,
     /// Bumped whenever what the cockpit would show changes, so a listener can re-read instead of
     /// polling: a request opened, resolved, removed, or reaching its cap.
     changes: Arc<watch::Sender<u64>>,
@@ -106,6 +144,8 @@ impl HelpRegistry {
         Self {
             max_wait,
             entries: Mutex::new(HashMap::new()),
+            last_resolved: StdMutex::new(HashMap::new()),
+            superseded_ids: StdMutex::new(Vec::new()),
             changes: Arc::new(watch::Sender::new(0)),
         }
     }
@@ -132,23 +172,75 @@ impl HelpRegistry {
     pub async fn open(&self, session: &SessionId, params: HelpOpenParams) -> Arc<HelpEntry> {
         let mut entries = self.entries.lock().await;
         let max_wait = self.max_wait;
-        entries.retain(|_, entry| entry.created.elapsed() < max_wait);
+        entries.retain(|_, entry| entry.age() < max_wait);
+        // neo-local: a captcha series on one tab is one help request.
+        let tab = params.browser_tab_id;
         if let Some(existing) = entries.get(session)
             && !existing.resolved.load(Ordering::Acquire)
         {
-            return existing.clone();
+            if tab.is_some() && existing.browser_tab_id == tab {
+                let sequence = existing.sequence.load(Ordering::Acquire) + 1;
+                existing.sequence.store(sequence, Ordering::Release);
+                existing.continuation.store(true, Ordering::Release);
+                if let Ok(mut content) = existing.content.lock() {
+                    *content = EntryContent {
+                        reason: params.reason,
+                        details: continuation_text(sequence, params.details),
+                        resume_hint: params.resume_hint,
+                        kind: params.kind,
+                        url: params.url,
+                        title: params.title,
+                    };
+                }
+                // The new check gets the full wait.
+                if let Ok(mut created) = existing.created.lock() {
+                    *created = Instant::now();
+                }
+                existing.requested_at_ms.store(now_ms(), Ordering::Release);
+                let existing = existing.clone();
+                drop(entries);
+                self.announce_change();
+                self.announce_at_cap();
+                return existing;
+            }
+            if tab.is_none() || existing.browser_tab_id.is_none() {
+                return existing.clone();
+            }
+            // A request on another tab replaces this one; its waiters get a clear outcome.
+            existing.superseded.store(true, Ordering::Release);
+            existing.notify.notify_waiters();
+            if let Ok(mut ids) = self.superseded_ids.lock() {
+                ids.push(existing.request_id.clone());
+            }
+            entries.remove(session);
         }
+        let previous = tab.and_then(|tab| {
+            let mut resolved = self.last_resolved.lock().ok()?;
+            resolved.retain(|_, (at, _)| at.elapsed() < SERIES_WINDOW);
+            resolved.get(&(session.clone(), tab)).map(|(_, seq)| *seq)
+        });
+        let sequence = previous.map_or(1, |seq| seq + 1);
+        let details = if previous.is_some() {
+            continuation_text(sequence, params.details)
+        } else {
+            params.details
+        };
         let entry = Arc::new(HelpEntry {
             request_id: params.request_id,
-            reason: params.reason,
-            details: params.details,
-            resume_hint: params.resume_hint,
-            kind: params.kind,
+            content: StdMutex::new(EntryContent {
+                reason: params.reason,
+                details,
+                resume_hint: params.resume_hint,
+                kind: params.kind,
+                url: params.url,
+                title: params.title,
+            }),
+            continuation: AtomicBool::new(previous.is_some()),
+            sequence: AtomicU32::new(sequence),
+            superseded: AtomicBool::new(false),
             browser_tab_id: params.browser_tab_id,
-            url: params.url,
-            title: params.title,
-            requested_at_ms: now_ms(),
-            created: Instant::now(),
+            requested_at_ms: AtomicI64::new(now_ms()),
+            created: StdMutex::new(Instant::now()),
             resolved: AtomicBool::new(false),
             note: StdMutex::new(None),
             notify: Notify::new(),
@@ -156,14 +248,20 @@ impl HelpRegistry {
         entries.insert(session.clone(), entry.clone());
         drop(entries);
         self.announce_change();
-        // An expired request disappears from the snapshot without any call, so say so when the
-        // cap passes; a listener re-reads and drops it.
+        self.announce_at_cap();
+        entry
+    }
+
+    /// An expired request disappears from the snapshot without any call, so say so when the
+    /// cap passes; a listener re-reads and drops it. An earlier announcement for a request that
+    /// was continued fires too soon, which only makes a listener re-read and find it still live.
+    fn announce_at_cap(&self) {
         let changes = self.changes.clone();
+        let max_wait = self.max_wait;
         tokio::spawn(async move {
             tokio::time::sleep(max_wait).await;
             changes.send_modify(|version| *version = version.wrapping_add(1));
         });
-        entry
     }
 
     pub async fn get(&self, session: &SessionId) -> Option<Arc<HelpEntry>> {
@@ -172,15 +270,21 @@ impl HelpRegistry {
 
     /// Hand control back to a waiting agent. Returns true when a pending request was found.
     pub async fn resolve(&self, session: &SessionId, note: Option<String>) -> bool {
-        let entry = { self.entries.lock().await.get(session).cloned() };
-        match entry {
-            Some(entry) => {
-                entry.mark_resolved(note);
-                self.announce_change();
-                true
-            }
-            None => false,
+        // neo-local: record and mark under the entries lock, so `open` sees one consistent state.
+        let entries = self.entries.lock().await;
+        let Some(entry) = entries.get(session) else {
+            return false;
+        };
+        if let Some(tab) = entry.browser_tab_id
+            && let Ok(mut resolved) = self.last_resolved.lock()
+        {
+            resolved.retain(|_, (at, _)| at.elapsed() < SERIES_WINDOW);
+            resolved.insert((session.clone(), tab), (Instant::now(), entry.sequence()));
         }
+        entry.mark_resolved(note);
+        drop(entries);
+        self.announce_change();
+        true
     }
 
     /// Remove the entry only if it is still the one this waiter owns, so a stale waiter from an
@@ -204,12 +308,16 @@ impl HelpRegistry {
         session: &SessionId,
         entry: &Arc<HelpEntry>,
     ) -> Option<HelpWaitOutcome> {
+        // neo-local: replaced by a request on another tab; nothing to remove.
+        if entry.superseded.load(Ordering::Acquire) {
+            return Some(HelpWaitOutcome::Superseded);
+        }
         if entry.resolved.load(Ordering::Acquire) {
             let note = entry.take_note();
             self.remove_if_current(session, entry).await;
             return Some(HelpWaitOutcome::Resolved { note });
         }
-        if entry.created.elapsed() >= self.max_wait {
+        if entry.age() >= self.max_wait {
             self.remove_if_current(session, entry).await;
             return Some(HelpWaitOutcome::TimedOut);
         }
@@ -231,7 +339,7 @@ impl HelpRegistry {
             return outcome;
         }
         let waiting = || HelpWaitOutcome::Waiting {
-            elapsed_seconds: entry.created.elapsed().as_secs() as i64,
+            elapsed_seconds: entry.age().as_secs() as i64,
         };
         tokio::select! {
             () = entry.notify.notified() => {
@@ -248,14 +356,24 @@ impl HelpRegistry {
         }
     }
 
-    // neo-local: (request id, native tab id) of every request the cockpit would still show.
-    pub async fn open_requests(&self) -> Vec<(String, Option<i64>)> {
+    // neo-local: the ids of requests replaced since the last call, so their notification can be
+    // cleared in every worker.
+    pub fn take_superseded(&self) -> Vec<String> {
+        self.superseded_ids
+            .lock()
+            .map(|mut ids| std::mem::take(&mut *ids))
+            .unwrap_or_default()
+    }
+
+    // neo-local: (request id, native tab id, continuation) of every request the cockpit would
+    // still show. A continuation raises no alert, but a worker that missed the wrapper may show one.
+    pub async fn open_requests(&self) -> Vec<(String, Option<i64>, bool)> {
         self.entries
             .lock()
             .await
             .values()
-            .filter(|e| !e.resolved.load(Ordering::Acquire) && e.created.elapsed() < self.max_wait)
-            .map(|e| (e.request_id.clone(), e.browser_tab_id))
+            .filter(|e| !e.resolved.load(Ordering::Acquire) && e.age() < self.max_wait)
+            .map(|e| (e.request_id.clone(), e.browser_tab_id, e.is_continuation()))
             .collect()
     }
 
@@ -268,7 +386,7 @@ impl HelpRegistry {
             .find(|e| {
                 e.request_id == request_id
                     && !e.resolved.load(Ordering::Acquire)
-                    && e.created.elapsed() < self.max_wait
+                    && e.age() < self.max_wait
             })
             .cloned()
     }
@@ -289,23 +407,36 @@ impl HelpRegistry {
     ) -> Option<HelpRequest> {
         let entries = self.entries.lock().await;
         let entry = entries.get(session)?.clone();
-        if entry.resolved.load(Ordering::Acquire) || entry.created.elapsed() >= self.max_wait {
+        if entry.resolved.load(Ordering::Acquire) || entry.age() >= self.max_wait {
             return None;
         }
         let tab = entry.browser_tab_id.or(fallback_tab_id)?;
+        let content = entry.content.lock().ok()?;
         let mut wire = HelpRequest::new(
             entry.request_id.clone(),
-            entry.reason.clone(),
+            content.reason.clone(),
             tab,
-            entry.requested_at_ms,
+            entry.requested_at_ms.load(Ordering::Acquire),
         );
-        wire.details = entry.details.clone();
-        wire.resume_hint = entry.resume_hint.clone();
-        wire.kind = entry.kind;
-        wire.url = entry.url.clone().or(fallback_url);
-        wire.title = entry.title.clone().or(fallback_title);
+        wire.details = content.details.clone();
+        wire.resume_hint = content.resume_hint.clone();
+        wire.kind = content.kind;
+        wire.url = content.url.clone().or(fallback_url);
+        wire.title = content.title.clone().or(fallback_title);
         Some(wire)
     }
+}
+
+// neo-local: a request on the same tab within this long of the last resolution continues it.
+const SERIES_WINDOW: Duration = Duration::from_secs(120);
+
+// neo-local
+fn continuation_text(sequence: u32, instructions: Option<String>) -> Option<String> {
+    let prefix = format!("Another check ({sequence}): ");
+    Some(match instructions {
+        Some(text) => format!("{prefix}{text}"),
+        None => prefix.trim_end().to_string(),
+    })
 }
 
 fn now_ms() -> i64 {
@@ -390,6 +521,183 @@ mod tests {
         let second = registry.open(&session, params("req-2")).await;
         assert_eq!(first.request_id(), "req-1");
         assert_eq!(second.request_id(), "req-1");
+    }
+
+    // neo-local
+    fn tab_params(id: &str, tab: i64, text: &str) -> HelpOpenParams {
+        HelpOpenParams {
+            browser_tab_id: Some(tab),
+            details: Some(text.to_string()),
+            ..params(id)
+        }
+    }
+
+    // neo-local
+    #[tokio::test(start_paused = true)]
+    async fn human_help_second_request_within_the_window_is_a_continuation() {
+        let registry = HelpRegistry::new(Duration::from_secs(600));
+        let session = SessionId::new("s1");
+        let first = registry.open(&session, tab_params("r1", 7, "solve")).await;
+        assert!(!first.is_continuation());
+        assert_eq!(first.sequence(), 1);
+        registry.resolve(&session, None).await;
+        wait(&registry, &session, &first, Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(119)).await;
+        let second = registry.open(&session, tab_params("r2", 7, "again")).await;
+        assert_eq!(second.request_id(), "r2");
+        assert!(second.is_continuation());
+        assert_eq!(second.sequence(), 2);
+        let wire = registry.snapshot(&session, None, None, None).await;
+        assert_eq!(
+            wire.and_then(|w| w.details).as_deref(),
+            Some("Another check (2): again")
+        );
+        // The series keeps counting.
+        registry.resolve(&session, None).await;
+        wait(&registry, &session, &second, Duration::from_secs(1)).await;
+        let third = registry.open(&session, tab_params("r3", 7, "more")).await;
+        assert_eq!(third.sequence(), 3);
+    }
+
+    // neo-local
+    #[tokio::test(start_paused = true)]
+    async fn human_help_request_after_the_window_is_fresh() {
+        let registry = HelpRegistry::new(Duration::from_secs(600));
+        let session = SessionId::new("s1");
+        let first = registry.open(&session, tab_params("r1", 7, "solve")).await;
+        registry.resolve(&session, None).await;
+        wait(&registry, &session, &first, Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(121)).await;
+        let second = registry.open(&session, tab_params("r2", 7, "again")).await;
+        assert!(!second.is_continuation());
+        assert_eq!(second.sequence(), 1);
+        let wire = registry.snapshot(&session, None, None, None).await;
+        assert_eq!(wire.and_then(|w| w.details).as_deref(), Some("again"));
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn human_help_other_tab_is_not_a_continuation() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let session = SessionId::new("s1");
+        let first = registry.open(&session, tab_params("r1", 7, "solve")).await;
+        registry.resolve(&session, None).await;
+        wait(&registry, &session, &first, Duration::from_secs(1)).await;
+        let second = registry.open(&session, tab_params("r2", 8, "other")).await;
+        assert!(!second.is_continuation());
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn human_help_call_while_open_updates_the_open_request() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let session = SessionId::new("s1");
+        let first = registry.open(&session, tab_params("r1", 7, "solve")).await;
+        let second = registry.open(&session, tab_params("r2", 7, "next")).await;
+        assert_eq!(second.request_id(), "r1");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(second.is_continuation());
+        assert_eq!(second.sequence(), 2);
+        let wire = registry.snapshot(&session, None, None, None).await;
+        assert_eq!(
+            wire.and_then(|w| w.details).as_deref(),
+            Some("Another check (2): next")
+        );
+        assert_eq!(
+            registry.open_requests().await,
+            vec![("r1".to_string(), Some(7), true)]
+        );
+    }
+
+    // neo-local
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn human_help_resolve_racing_a_continuation_keeps_the_sequence() {
+        for i in 0..50 {
+            let registry = Arc::new(HelpRegistry::new(Duration::from_secs(60)));
+            let session = SessionId::new(format!("s{i}"));
+            registry.open(&session, tab_params("r1", 7, "solve")).await;
+            let resolver = {
+                let (registry, session) = (registry.clone(), session.clone());
+                tokio::spawn(async move { registry.resolve(&session, None).await })
+            };
+            let opener = {
+                let (registry, session) = (registry.clone(), session.clone());
+                tokio::spawn(
+                    async move { registry.open(&session, tab_params("r2", 7, "again")).await },
+                )
+            };
+            resolver.await.unwrap();
+            let second = opener.await.unwrap();
+            assert_eq!(second.sequence(), 2);
+            assert!(second.is_continuation());
+            // Whichever order won, the next request continues the series at 3 once resolved.
+            registry.resolve(&session, None).await;
+            let third = registry.open(&session, tab_params("r3", 7, "more")).await;
+            assert_eq!(third.sequence(), 3, "iteration {i}");
+        }
+    }
+
+    // neo-local
+    #[tokio::test(start_paused = true)]
+    async fn human_help_in_place_continuation_gets_the_full_wait_and_new_content() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let session = SessionId::new("s1");
+        registry.open(&session, tab_params("r1", 7, "solve")).await;
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        let mut again = tab_params("r2", 7, "next");
+        again.reason = "second captcha".into();
+        again.url = Some("https://shop/two".into());
+        registry.open(&session, again).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let wire = registry
+            .snapshot(&session, None, None, None)
+            .await
+            .expect("still live 30 s after the second check");
+        assert_eq!(wire.reason, "second captcha");
+        assert_eq!(wire.url.as_deref(), Some("https://shop/two"));
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert!(
+            registry
+                .snapshot(&session, None, None, None)
+                .await
+                .is_none()
+        );
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn human_help_request_on_another_tab_replaces_the_open_one() {
+        let registry = Arc::new(HelpRegistry::new(Duration::from_secs(60)));
+        let session = SessionId::new("s1");
+        let first = registry.open(&session, tab_params("r1", 7, "solve")).await;
+        let waiter = {
+            let (registry, session, first) = (registry.clone(), session.clone(), first.clone());
+            tokio::spawn(
+                async move { wait(&registry, &session, &first, Duration::from_secs(30)).await },
+            )
+        };
+        tokio::task::yield_now().await;
+        let second = registry.open(&session, tab_params("r2", 8, "other")).await;
+        assert_eq!(second.request_id(), "r2");
+        assert!(!second.is_continuation());
+        assert_eq!(waiter.await.unwrap(), HelpWaitOutcome::Superseded);
+        assert_eq!(registry.take_superseded(), vec!["r1".to_string()]);
+        assert!(registry.take_superseded().is_empty());
+        assert_eq!(registry.get(&session).await.unwrap().request_id(), "r2");
+    }
+
+    // neo-local
+    #[tokio::test(start_paused = true)]
+    async fn human_help_resolve_prunes_old_series_records() {
+        let registry = HelpRegistry::new(Duration::from_secs(600));
+        let old = SessionId::new("old");
+        registry.open(&old, tab_params("r1", 7, "x")).await;
+        registry.resolve(&old, None).await;
+        tokio::time::advance(Duration::from_secs(121)).await;
+        let new = SessionId::new("new");
+        registry.open(&new, tab_params("r2", 8, "y")).await;
+        registry.resolve(&new, None).await;
+        assert_eq!(registry.last_resolved.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -201,7 +201,8 @@ pub struct BlankTab {
     pub audible: bool,
     pub discarded: bool,
     /// `None` when the tab is in no group.
-    pub group_id: Option<i64>,
+    // neo-local: group ids are opaque strings in the browser's API.
+    pub group_id: Option<String>,
 }
 
 /// A tab left at `about:blank` by a failed open, closed after it stayed blank for `grace_ms`.
@@ -220,7 +221,8 @@ pub fn is_stray_blank(
     if tab.active || tab.pinned || tab.audible || tab.discarded {
         return false;
     }
-    if tab.group_id.is_some_and(|g| g >= 0) && !is_agent_group_title(group_title) {
+    if tab.group_id.as_deref().is_some_and(|g| !g.is_empty()) && !is_agent_group_title(group_title)
+    {
         return false;
     }
     blank_since_ms > 0 && now_ms - blank_since_ms >= grace_ms
@@ -233,6 +235,7 @@ mod tests {
 
     fn win(urls: &[String]) -> WinSnap {
         WinSnap {
+            window_id: 0,
             focused: false,
             tabs: urls
                 .iter()
@@ -394,7 +397,7 @@ mod tests {
         let now = 10 * STRAY_BLANK_MS;
         let tab = BlankTab {
             url: "about:blank".into(),
-            group_id: Some(5),
+            group_id: Some("251EA38E3DADA90817518181D96716BE".into()),
             ..BlankTab::default()
         };
         let old = now - STRAY_BLANK_MS;

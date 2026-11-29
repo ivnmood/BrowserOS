@@ -34,6 +34,8 @@
 const $ = (id) => document.getElementById(id);
 const when = (ms) => ms ? new Date(ms).toLocaleString() : 'never';
 const clear = (el) => { while (el.firstChild) el.removeChild(el.firstChild); };
+// neo-local: the buttons change the browser, so they work only when the mode is on.
+let isOn = false;
 function row(text, sub, label, onClick) {
   const r = document.createElement('div'); r.className = 'row';
   const d = document.createElement('div');
@@ -42,6 +44,7 @@ function row(text, sub, label, onClick) {
   r.append(d);
   if (label) {
     const b = document.createElement('button'); b.textContent = label;
+    if (!isOn) { b.disabled = true; b.title = 'Set tab_keeper to on to use this'; r.append(b); return r; }
     b.onclick = async () => { b.disabled = true; try { await onClick(); } catch (e) { $('error').textContent = String(e.message || e); } b.disabled = false; load(); };
     r.append(b);
   }
@@ -57,7 +60,8 @@ async function load() {
   try {
     const [state, snaps] = await Promise.all([call('GET', '/api/v1/tab-keeper/state'), call('GET', '/api/v1/tab-keeper/snapshots')]);
     const c = state.counters;
-    $('summary').textContent = 'Mode: ' + state.mode + (state.writesFrozen ? ' (writes paused)' : '') +
+    isOn = state.mode === 'on';
+    $('summary').textContent = 'Mode: ' + state.mode + (isOn ? '' : ' (read only: buttons are off until the mode is on)') + (state.writesFrozen ? ' (writes paused)' : '') +
       '. Discarded ' + c.discarded + ', closed ' + c.closed + ', restored ' + c.restored + ' tabs.';
     $('error').textContent = state.lastError ? 'Last error: ' + state.lastError : '';
     const w = $('windows'); clear(w);

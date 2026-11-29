@@ -52,9 +52,9 @@ const PROFILE_NOTE: &str = "\
 Listings and page operations include only normal windows of one regular profile: the \
 browser_target selection, or the original Default profile (directory \"Default\") when \
 none is set, whatever window is focused. OAuth/window.open popups return \
-page_out_of_scope. With no selection and no Default window, tabs new opens the page in a \
-new inactive Default window; with a selection and no normal window, use windows create \
-after browser_profiles load.";
+page_out_of_scope. When the profile has no normal window, tabs new opens the page in a \
+background window the server provides, for a selected profile as well (after \
+browser_profiles load).";
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]

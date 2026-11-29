@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const DESCRIPTION: &str = "Discover existing regular browser profiles (list) or load one (load). load accepts at most one exact name or native browserProfileId; omit both to load this task's selected profile. Missing or ambiguous names fail without creating anything. Loading never binds, creates a profile, or opens a window; use browser_target set for task selection and separate windows create for a normal window. loaded=true means this call initiated loading; false means already loaded or joined another load. Native saved-profile handles differ from live CDP browserContextId and expire on browser restart.";
+const DESCRIPTION: &str = "Discover existing regular browser profiles (list) or load one (load). load accepts at most one exact name or native browserProfileId; omit both to load this task's selected profile. Missing or ambiguous names fail without creating anything. Loading never binds, creates a profile, or opens a window; use browser_target set for task selection; tabs new opens a background window when the profile has none. loaded=true means this call initiated loading; false means already loaded or joined another load. Native saved-profile handles differ from live CDP browserContextId and expire on browser restart.";
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

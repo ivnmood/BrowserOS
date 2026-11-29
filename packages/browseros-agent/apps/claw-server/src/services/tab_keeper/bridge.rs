@@ -174,6 +174,7 @@ pub(crate) mod mock {
         replies: Mutex<std::collections::BTreeMap<String, Value>>,
         next_id: std::sync::atomic::AtomicI64,
         sequences: Mutex<std::collections::BTreeMap<String, Vec<Value>>>,
+        delays: Mutex<std::collections::BTreeMap<String, std::time::Duration>>,
         events: broadcast::Sender<Arc<CdpEvent>>,
         targeted: TargetedEvents,
     }
@@ -187,6 +188,7 @@ pub(crate) mod mock {
                 replies: Mutex::default(),
                 next_id: std::sync::atomic::AtomicI64::new(100),
                 sequences: Mutex::default(),
+                delays: Mutex::default(),
                 events: broadcast::channel(8).0,
                 targeted: TargetedEvents::default(),
             })
@@ -206,6 +208,14 @@ pub(crate) mod mock {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(method.to_string(), replies);
+        }
+
+        /// Makes every answer to `method` wait this long.
+        pub fn set_delay(&self, method: &str, delay: std::time::Duration) {
+            self.delays
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(method.to_string(), delay);
         }
 
         fn next(&self) -> i64 {
@@ -270,6 +280,15 @@ pub(crate) mod mock {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((method.to_string(), params));
+                let delay = self
+                    .delays
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(method)
+                    .copied();
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
                 Ok(match method {
                     "Target.getTargets" => json!({
                         "targetInfos": self.targets.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -294,7 +313,9 @@ pub(crate) mod mock {
                         json!({"window":{"windowId":window_id,"activeTabId":self.next()}})
                     }
                     "Browser.createTab" => json!({"tab":{"tabId":self.next()}}),
-                    "Browser.createTabGroup" => json!({"group":{"groupId":self.next()}}),
+                    "Browser.createTabGroup" => {
+                        json!({"group":{"groupId":format!("{:032X}", self.next())}})
+                    }
                     other => self
                         .replies
                         .lock()
@@ -419,5 +440,33 @@ mod tests {
         let contexts = ExtensionTabs::new().contexts(&session).await?;
         assert_eq!(contexts, vec!["ctx-a", "ctx-b"]);
         Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn an_attach_that_finishes_after_the_timeout_is_detached() {
+        let cdp = MockCdp::new(Vec::new(), json!(true));
+        cdp.set_delay("Target.attachToTarget", Duration::from_millis(80));
+        let session = cdp.session();
+        let result =
+            extension_worker::eval_in_worker(&session, "w", "1".into(), Duration::from_millis(10))
+                .await;
+        assert!(result.is_err(), "the timeout covers the attach");
+        // The attach completes in the background and its session is detached.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(cdp.calls_of(&["Target.detachFromTarget"]).len(), 1);
+        assert!(cdp.expressions().is_empty(), "nothing was evaluated");
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn a_normal_evaluation_detaches_once() {
+        let cdp = MockCdp::new(Vec::new(), json!(true));
+        let session = cdp.session();
+        let value =
+            extension_worker::eval_in_worker(&session, "w", "1".into(), Duration::from_secs(2))
+                .await;
+        assert_eq!(value, Ok(json!(true)));
+        assert_eq!(cdp.calls_of(&["Target.detachFromTarget"]).len(), 1);
     }
 }

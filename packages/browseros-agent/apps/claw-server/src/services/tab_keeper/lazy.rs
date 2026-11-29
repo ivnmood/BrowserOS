@@ -22,6 +22,9 @@ const SCAN: Duration = Duration::from_secs(2);
 pub struct Timing {
     pub window_ms: i64,
     pub scan: Duration,
+    // neo-local: how long the browser had been running when lazy start began. The 15 s and 90 s
+    // windows count from the browser's start, not from the end of the startup check.
+    pub since_start_ms: i64,
 }
 
 impl Default for Timing {
@@ -29,6 +32,7 @@ impl Default for Timing {
         Self {
             window_ms: WINDOW_MS,
             scan: SCAN,
+            since_start_ms: 0,
         }
     }
 }
@@ -72,8 +76,17 @@ impl LazySet {
 }
 
 /// Scans every 2 s until the window ends or the connection goes away.
-pub async fn run(keeper: Arc<TabKeeper>, session: Arc<BrowserSession>, cancel: CancellationToken) {
-    run_with(keeper, session, cancel, Timing::default()).await;
+pub async fn run(
+    keeper: Arc<TabKeeper>,
+    session: Arc<BrowserSession>,
+    cancel: CancellationToken,
+    since_start_ms: i64,
+) {
+    let timing = Timing {
+        since_start_ms,
+        ..Timing::default()
+    };
+    run_with(keeper, session, cancel, timing).await;
 }
 
 pub async fn run_with(
@@ -83,16 +96,20 @@ pub async fn run_with(
     timing: Timing,
 ) {
     let start = Instant::now();
+    let offset = timing.since_start_ms.max(0);
     let mut set = LazySet::default();
     let mut logged: HashSet<Key> = HashSet::new();
     let mut warned: HashSet<String> = HashSet::new();
     loop {
-        let elapsed = start.elapsed().as_millis() as i64;
+        let elapsed = start.elapsed().as_millis() as i64 + offset;
         if elapsed > timing.window_ms || !session.is_connected() {
             return;
         }
         match keeper.bridge().contexts(&session).await {
             Ok(contexts) => {
+                // neo-local: agent tabs are the agent's to manage: a group named like an agent's,
+                // or a tab a session owns.
+                let agent_groups = super::agent::agent_group_ids(&session).await;
                 for context in contexts {
                     let tabs = match keeper.bridge().query(&session, &context).await {
                         Ok(tabs) => tabs,
@@ -104,6 +121,8 @@ pub async fn run_with(
                             continue;
                         }
                     };
+                    let mut tabs = tabs;
+                    keeper.drop_agent_tabs(&mut tabs, &agent_groups).await;
                     for id in set.observe(&context, &tabs, elapsed) {
                         if keeper.mode() == TabKeeperMode::On {
                             if let Ok(true) = keeper.bridge().discard(&session, &context, id).await

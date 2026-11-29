@@ -38,6 +38,33 @@ pub enum AccessibilityDomain {
     Enabled,
 }
 
+// neo-local
+/// Lets the host pick the window an agent's first page opens in when the default profile has no
+/// window. `None` keeps core's own path (a new normal window).
+pub trait WindowProvider: Send + Sync {
+    /// The window an agent's page or window request should use for a profile with browser
+    /// context `context`, or `None` for core's default behavior. A host answers only while the
+    /// profile has no window of the person's.
+    fn window_for_profile<'a>(&'a self, context: &'a str)
+    -> BoxFuture<'a, Option<crate::WindowId>>;
+
+    /// Core opened `window` on an agent's behalf (no provider window was available, or the
+    /// agent asked for a new one). The host records it as an agent window.
+    fn window_created_for_agent(&self, _window: crate::WindowId) {}
+
+    /// Whether `window` is one the host made for agents. Core refuses to activate or show it:
+    /// agent windows are never brought to the front.
+    fn is_agent_window(&self, _window: crate::WindowId) -> bool {
+        false
+    }
+
+    /// Whether `window` is the host's shared agent window, which many agents use and which the
+    /// host closes by itself. Core refuses to close it on an agent's request.
+    fn is_provider_window(&self, _window: crate::WindowId) -> bool {
+        false
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct BrowserSessionHooks {
     pub page_manager: PageManagerHooks,
@@ -57,6 +84,8 @@ pub struct BrowserSession {
     pub windows: Arc<WindowManager>,
     frames: Arc<FrameRegistry>,
     observers: Mutex<HashMap<PageId, Arc<Observer>>>,
+    // neo-local
+    window_provider: std::sync::RwLock<Option<Arc<dyn WindowProvider>>>,
 }
 
 impl BrowserSession {
@@ -169,7 +198,27 @@ impl BrowserSession {
             windows,
             frames,
             observers: Mutex::new(HashMap::new()),
+            // neo-local
+            window_provider: std::sync::RwLock::new(None),
         }
+    }
+
+    // neo-local
+    /// Sets the hook that may supply the window for a profile with none (see [`WindowProvider`]).
+    pub fn set_window_provider(&self, provider: Option<Arc<dyn WindowProvider>>) {
+        *self
+            .window_provider
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = provider;
+    }
+
+    // neo-local
+    #[must_use]
+    pub fn window_provider(&self) -> Option<Arc<dyn WindowProvider>> {
+        self.window_provider
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     #[must_use]

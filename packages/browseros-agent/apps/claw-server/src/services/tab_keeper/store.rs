@@ -177,6 +177,7 @@ mod tests {
             taken_at_ms: at,
             live_context_id: None,
             windows: vec![WinSnap {
+                window_id: 0,
                 focused: true,
                 tabs: (0..tabs)
                     .map(|i| TabSnap {

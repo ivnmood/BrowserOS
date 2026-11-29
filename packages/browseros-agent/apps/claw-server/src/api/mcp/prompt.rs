@@ -24,7 +24,7 @@ step, step-by-step debugging, or when a run script genuinely cannot express it."
 /// the profile tools, so instructions must not send agents to them.
 const PROFILE_GUIDANCE: &str = r#"Every call works in one regular profile. With no browser_target selection it is
 the browser's original Default profile (directory "Default"), whatever window is
-focused; tabs new opens a new inactive Default window when it has none. Choose
+focused; tabs new opens a background window when the profile has none. Choose
 another profile once for the task when needed:
 - browser_profiles action="list" discovers saved regular profiles; action="load"
   loads an existing profile. Loading neither binds the task nor opens a window.
@@ -35,7 +35,7 @@ another profile once for the task when needed:
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
   load it with browser_profiles, select it with browser_target action="set", then
-  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
+  just call tabs action="new"; the server provides a background window. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -180,7 +180,7 @@ const PURSUE_FIRST: &str = "Pick the tool by the path, not the goal. If reaching
 // paragraphs are.
 const NEO_LOCAL_RULES_HEADING: &str = "Rules on this computer (neo-local):";
 const NEO_LOCAL_PROFILE_RULE: &str = r#"- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it."#;
-const NEO_LOCAL_WINDOW_RULE: &str = r#"- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group."#;
+const NEO_LOCAL_WINDOW_RULE: &str = r#"- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group. If the profile has no window of the user's, the server opens a background window for you."#;
 const NEO_LOCAL_SESSION_RULE: &str = "- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.";
 const NEO_LOCAL_RENDER_RULE: &str = "- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.";
 const NEO_LOCAL_HELP_RULE: &str = "- For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.";
@@ -188,6 +188,9 @@ const NEO_LOCAL_CHAT_RULE: &str =
     "- For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.";
 const NEO_LOCAL_TABS_RULE: &str = "- Leave the user's tabs as they are.";
 const NEO_LOCAL_HELP_STEPS_RULE: &str = "- When you need the user on a page (request_human_help), write numbered steps in the user's language: translate the page's text, say exactly what to click or type and how to submit. Repeat them in your chat.";
+// neo-local: an agent once spent a session writing OCR scripts over saved screenshots.
+const NEO_LOCAL_READ_RULE: &str = "- Read the page with snapshot (text and controls) or screenshot (the image comes back to you). Do not write your own OCR or image-processing scripts for pages. If you cannot see the image yourself, call request_human_help and ask the person to read it.";
+const NEO_LOCAL_READ_RULE_NO_HELP: &str = "- Read the page with snapshot (text and controls) or screenshot (the image comes back to you). Do not write your own OCR or image-processing scripts for pages. If you cannot see the image yourself, ask the person in chat to read it.";
 const NEO_LOCAL_CLOSE_RULE: &str = "- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.";
 
 fn neo_local_rules(human_help: HumanHelp, profile_targeting: bool) -> String {
@@ -205,6 +208,10 @@ fn neo_local_rules(human_help: HumanHelp, profile_targeting: bool) -> String {
         },
         NEO_LOCAL_TABS_RULE,
         NEO_LOCAL_CLOSE_RULE,
+        match human_help {
+            HumanHelp::On => NEO_LOCAL_READ_RULE,
+            HumanHelp::Off => NEO_LOCAL_READ_RULE_NO_HELP,
+        },
     ]);
     // neo-local: request_human_help exists only while human help is on.
     if human_help == HumanHelp::On {
@@ -397,6 +404,7 @@ mod tests {
         assert!(desktop.contains("- Leave the user's tabs as they are."));
         assert!(desktop.contains("- Close only your own tabs and groups."));
         assert!(desktop.contains("write numbered steps in the user's language"));
+        assert!(desktop.contains("Do not write your own OCR or image-processing scripts"));
         assert!(!text(ServerMode::Hosted).contains("neo-local"));
         // A tool the server does not offer is not named.
         let quiet = mcp_instructions(

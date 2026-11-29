@@ -72,20 +72,37 @@ pub async fn parent_start_ms() -> Option<i64> {
 }
 
 /// Tells when a count has not changed for `STABLE_MS`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Stability {
     last: Option<usize>,
     since_ms: i64,
+    hold_ms: i64,
+}
+
+impl Default for Stability {
+    fn default() -> Self {
+        Self::holding(STABLE_MS)
+    }
 }
 
 impl Stability {
+    /// A count that must hold for `hold_ms`.
+    #[must_use]
+    pub fn holding(hold_ms: i64) -> Self {
+        Self {
+            last: None,
+            since_ms: 0,
+            hold_ms,
+        }
+    }
+
     /// Feeds one sample; true once the count has held for `STABLE_MS`.
     pub fn observe(&mut self, count: usize, now_ms: i64) -> bool {
         if self.last != Some(count) {
             self.last = Some(count);
             self.since_ms = now_ms;
         }
-        now_ms - self.since_ms >= STABLE_MS
+        now_ms - self.since_ms >= self.hold_ms
     }
 }
 
@@ -151,6 +168,44 @@ pub(super) async fn wait_stable(session: &BrowserSession, cancel: &CancellationT
     }
 }
 
+/// Windows and tabs together: either changing means the browser is still opening things.
+async fn window_and_tab_count(session: &BrowserSession) -> Option<usize> {
+    let tabs = tab_count(session).await?;
+    let windows = session
+        .cdp("Browser.getWindows", json!({}), None)
+        .await
+        .ok()?;
+    Some(tabs + windows["windows"].as_array()?.len() * 1_000_000)
+}
+
+// neo-local
+/// Waits until the window count and the tab count have held for `stable_ms`, or `STABLE_MAX_MS`
+/// passes. After a profile reopen the browser may restore several windows one by one. False on
+/// cancel.
+pub(super) async fn wait_settled(
+    session: &BrowserSession,
+    cancel: &CancellationToken,
+    stable_ms: i64,
+) -> bool {
+    let start = Instant::now();
+    let mut stability = Stability::holding(stable_ms);
+    loop {
+        let now = start.elapsed().as_millis() as i64;
+        if let Some(count) = window_and_tab_count(session).await
+            && stability.observe(count, now)
+        {
+            return true;
+        }
+        if now >= STABLE_MAX_MS {
+            return true;
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return false,
+            () = tokio::time::sleep(POLL) => {}
+        }
+    }
+}
+
 /// Restores the windows the stored snapshots have and the browser lost. In shadow mode it only
 /// logs what it would restore.
 pub async fn run_check(
@@ -175,6 +230,11 @@ pub(super) async fn check(keeper: &TabKeeper, session: &Arc<BrowserSession>) -> 
         .map_err(|e| e.to_string())?;
     let contexts = profile_contexts(&live, &profiles);
     let dry_run = keeper.mode() != TabKeeperMode::On;
+    // neo-local: only the person's windows count, and their agent-group tabs do not match the
+    // saved windows. An agent window is not a reason to restore into it.
+    let user_ids = keeper.user_window_ids(session, &live).await;
+    let groups = super::agent::agent_group_ids(session).await;
+    let live = super::agent::without_agent_tabs(&live, &groups);
     for profile in keeper.store().profiles().await.map_err(|e| e.to_string())? {
         let Some(stored) = keeper
             .store()
@@ -186,13 +246,24 @@ pub(super) async fn check(keeper: &TabKeeper, session: &Arc<BrowserSession>) -> 
         };
         let live_here: Vec<LiveWindow> = live
             .iter()
-            .filter(|w| w.profile_key == profile)
+            .filter(|w| w.profile_key == profile && user_ids.contains(&w.window_id))
             .cloned()
             .collect();
-        let plan = plan_restore(&stored.snap, &live_here);
+        if live_here.is_empty() {
+            // The person closed this profile, or only an agent has windows in it. Its windows
+            // come back when they reopen it.
+            tracing::info!(
+                profile,
+                "tab keeper: the profile has no window of the person's; not restoring"
+            );
+            continue;
+        }
+        let mut plan = plan_restore(&stored.snap, &live_here);
         if plan.missing.is_empty() {
             continue;
         }
+        // neo-local: a lone new-tab window may be the person's own; restore into new windows.
+        plan.reuse = None;
         let Some(context) = contexts.get(&profile) else {
             tracing::warn!(
                 profile,

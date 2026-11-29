@@ -3101,6 +3101,291 @@ async fn default_without_a_window_opens_an_inactive_normal_window_there() -> Tes
     Ok(())
 }
 
+// neo-local
+struct FixedWindow {
+    window: Option<WindowId>,
+    asked: std::sync::Mutex<Vec<String>>,
+    created: std::sync::Mutex<Vec<WindowId>>,
+}
+impl FixedWindow {
+    fn new(window: Option<WindowId>) -> Arc<Self> {
+        Arc::new(Self {
+            window,
+            asked: Default::default(),
+            created: Default::default(),
+        })
+    }
+}
+impl crate::WindowProvider for FixedWindow {
+    fn window_for_profile<'a>(
+        &'a self,
+        context: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Option<WindowId>> {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(context.to_string());
+        let window = self.window;
+        Box::pin(async move { window })
+    }
+    fn window_created_for_agent(&self, window: WindowId) {
+        self.created
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(window);
+    }
+    fn is_agent_window(&self, window: WindowId) -> bool {
+        self.window == Some(window)
+    }
+    fn is_provider_window(&self, window: WindowId) -> bool {
+        self.window == Some(window)
+    }
+}
+
+/// A view of the profile `original` bound explicitly, as `browser_target set` does.
+async fn explicit_view(native: Arc<Native>) -> BrowserView {
+    let mut original = binding(None);
+    original.intent.browser_profile_id = BrowserProfileId("original".into());
+    original.intent.directory = "Default".into();
+    BrowserView::capture(
+        BrowserSession::new_with_native(
+            native,
+            crate::BrowserSessionHooks::default(),
+            current_native(),
+        ),
+        Some(original),
+        None,
+    )
+    .await
+}
+
+// neo-local
+#[tokio::test]
+async fn a_window_provider_names_the_window_of_a_profile_without_one() -> TestResult {
+    let native = default_native(true, false);
+    let view = default_view(native.clone()).await;
+    // The host's window appears after the capture, as an agent window would.
+    native
+        .lock()
+        .windows
+        .push(window(40, "original", "normal", false));
+    let provider = FixedWindow::new(Some(WindowId(40)));
+    view.session.set_window_provider(Some(provider.clone()));
+    let opened = view
+        .new_page("https://first.test/", NewPageOptions::default())
+        .await?;
+    assert!(
+        native.calls("Browser.createWindow").is_empty(),
+        "core opened its own window"
+    );
+    assert_eq!(opened.window_id, Some(WindowId(40)));
+    assert_eq!(
+        native.calls("Browser.createTab")[0].params["windowId"],
+        json!(40)
+    );
+    assert_eq!(
+        *provider.asked.lock().map_err(|e| e.to_string())?,
+        ["live-original"]
+    );
+    Ok(())
+}
+
+// neo-local
+#[tokio::test]
+async fn a_window_provider_serves_an_explicitly_bound_profile_too() -> TestResult {
+    let native = default_native(true, false);
+    let view = explicit_view(native.clone()).await;
+    native
+        .lock()
+        .windows
+        .push(window(40, "original", "normal", false));
+    view.session
+        .set_window_provider(Some(FixedWindow::new(Some(WindowId(40)))));
+    let opened = view
+        .new_page("https://personal.test/", NewPageOptions::default())
+        .await?;
+    assert!(native.calls("Browser.createWindow").is_empty());
+    assert_eq!(opened.window_id, Some(WindowId(40)));
+    // Without an answer the explicit target still says it has no window.
+    let bare = default_native(true, false);
+    let view = explicit_view(bare.clone()).await;
+    view.session
+        .set_window_provider(Some(FixedWindow::new(None)));
+    code(
+        view.new_page("https://personal.test/", NewPageOptions::default())
+            .await
+            .err()
+            .ok_or("opened without a window")?,
+        "no_profile_window",
+    );
+    assert!(bare.calls("Browser.createWindow").is_empty());
+    Ok(())
+}
+
+// neo-local
+#[tokio::test]
+async fn windows_create_and_raw_create_window_go_to_the_provider() -> TestResult {
+    let native = default_native(true, false);
+    let view = explicit_view(native.clone()).await;
+    native
+        .lock()
+        .windows
+        .push(window(40, "original", "normal", false));
+    view.session
+        .set_window_provider(Some(FixedWindow::new(Some(WindowId(40)))));
+    let created = view.create_window().await?;
+    assert_eq!(created.window_id, 40);
+    let raw = view.cdp("Browser.createWindow", json!({}), None).await?;
+    assert_eq!(raw["window"]["windowId"], json!(40));
+    assert!(
+        native.calls("Browser.createWindow").is_empty(),
+        "a window was opened beside the agent window"
+    );
+    Ok(())
+}
+
+// neo-local
+#[tokio::test]
+async fn the_provider_window_reply_names_the_tab_just_made_not_the_active_one() -> TestResult {
+    let native = default_native(true, false);
+    let view = explicit_view(native.clone()).await;
+    native
+        .lock()
+        .windows
+        .push(window(40, "original", "normal", false));
+    native.lock().tabs.push(tab(41, 40, "original"));
+    view.session
+        .set_window_provider(Some(FixedWindow::new(Some(WindowId(40)))));
+    let raw = view
+        .cdp(
+            "Browser.createWindow",
+            json!({"url":"https://mine.test/"}),
+            None,
+        )
+        .await?;
+    let made = native.calls("Browser.createTab");
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].params["windowId"], json!(40));
+    assert_eq!(made[0].params["url"], json!("https://mine.test/"));
+    // The reply carries the new tab, which is not tab 41 that was already there.
+    assert!(raw["tab"]["tabId"].is_i64());
+    assert_ne!(raw["tab"]["tabId"], json!(41));
+    assert_eq!(raw["window"]["activeTabId"], raw["tab"]["tabId"]);
+    // Target.createTarget with newWindow answers with that tab too.
+    let target = view
+        .cdp(
+            "Target.createTarget",
+            json!({"url":"https://other.test/","newWindow":true}),
+            None,
+        )
+        .await?;
+    assert!(native.calls("Browser.getActiveTab").is_empty());
+    let created = native.calls("Browser.createTab");
+    assert_eq!(created.len(), 2);
+    assert!(target["targetId"].is_string());
+    Ok(())
+}
+
+// neo-local
+#[tokio::test]
+async fn the_shared_window_cannot_be_closed_or_brought_forward_by_an_agent() -> TestResult {
+    let native = default_native(true, false);
+    let view = explicit_view(native.clone()).await;
+    native
+        .lock()
+        .windows
+        .push(window(40, "original", "normal", false));
+    native.lock().tabs.push(tab(41, 40, "original"));
+    view.session
+        .set_window_provider(Some(FixedWindow::new(Some(WindowId(40)))));
+    code(
+        view.close_window(WindowId(40))
+            .await
+            .err()
+            .ok_or("closed")?,
+        "shared_window",
+    );
+    code(
+        view.cdp("Browser.closeWindow", json!({"windowId":40}), None)
+            .await
+            .err()
+            .ok_or("closed")?,
+        "shared_window",
+    );
+    for (method, params) in [
+        ("Browser.activateWindow", json!({"windowId":40})),
+        (
+            "Browser.setWindowVisibility",
+            json!({"windowId":40,"visible":true,"activate":true}),
+        ),
+        (
+            "Browser.setWindowVisibility",
+            json!({"windowId":40,"visible":false}),
+        ),
+        ("Browser.activateTab", json!({"tabId":41})),
+        ("Browser.showTab", json!({"tabId":41})),
+    ] {
+        code(
+            view.cdp(method, params, None).await.err().ok_or(method)?,
+            "agent_window_stays_in_the_background",
+        );
+    }
+    for method in [
+        "Browser.closeWindow",
+        "Browser.activateWindow",
+        "Browser.setWindowVisibility",
+        "Browser.activateTab",
+        "Browser.showTab",
+    ] {
+        assert!(native.calls(method).is_empty(), "{method} was sent");
+    }
+    Ok(())
+}
+
+// neo-local
+#[tokio::test]
+async fn a_window_core_opens_for_an_agent_is_reported() -> TestResult {
+    let native = default_native(true, false);
+    let view = default_view(native.clone()).await;
+    let provider = FixedWindow::new(None);
+    view.session.set_window_provider(Some(provider.clone()));
+    view.new_page("https://first.test/", NewPageOptions::default())
+        .await?;
+    let made = native
+        .lock()
+        .windows
+        .last()
+        .and_then(|w| w["windowId"].as_i64())
+        .ok_or("no window")?;
+    assert_eq!(
+        *provider.created.lock().map_err(|e| e.to_string())?,
+        [WindowId(made)]
+    );
+    // A window the agent asks for by hand is reported as well.
+    let more = view.create_window().await?;
+    assert!(
+        provider
+            .created
+            .lock()
+            .map_err(|e| e.to_string())?
+            .contains(&WindowId(more.window_id))
+    );
+    Ok(())
+}
+
+// neo-local
+#[tokio::test]
+async fn a_window_provider_with_no_answer_keeps_the_default_path() -> TestResult {
+    let native = default_native(true, false);
+    let view = default_view(native.clone()).await;
+    view.session
+        .set_window_provider(Some(FixedWindow::new(None)));
+    view.new_page("https://first.test/", NewPageOptions::default())
+        .await?;
+    assert_eq!(native.calls("Browser.createWindow").len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn unloaded_default_is_loaded_existing_only_before_admission() -> TestResult {
     let native = default_native(false, false);

@@ -1468,12 +1468,9 @@ impl BrowserView {
         }
         let window = match opts.window_id.or(scope.placement_window) {
             Some(window) => window,
-            None if scope.source == TargetSource::Default => self.create_default_window().await?,
-            None => {
-                return Err(
-                    TargetError::NoProfileWindow(scope.profile.browser_profile_id.clone()).into(),
-                );
-            }
+            // neo-local: for every target, not only Default. An explicit target without a window
+            // gets the host's agent window, or `no_profile_window`.
+            None => self.create_default_window().await?,
         };
         self.validate_window(window).await?;
         if let Some(group) = &opts.tab_group_id {
@@ -1602,6 +1599,22 @@ impl BrowserView {
         {
             return Ok(window);
         }
+        // neo-local: an explicit target has no window of its own to make; only the host's agent
+        // window can serve it. The Default target goes through createWindow below, where the host
+        // is asked first as well.
+        if let Some(scope) = self.scope()?
+            && scope.source != TargetSource::Default
+        {
+            return match self.provided_window().await? {
+                Some(window) => {
+                    *opened = Some(window);
+                    Ok(window)
+                }
+                None => Err(
+                    TargetError::NoProfileWindow(scope.profile.browser_profile_id.clone()).into(),
+                ),
+            };
+        }
         let created = Box::pin(self.scoped_root_cdp("Browser.createWindow", json!({}))).await?;
         let window = created["window"]["windowId"]
             .as_i64()
@@ -1712,14 +1725,57 @@ impl BrowserView {
             None => self.session.windows.list().await,
         }
     }
+    /// neo-local: the window the host offers instead of a new one for an agent, when the target
+    /// profile has none of the person's. It must be a window this view admits.
+    pub(super) async fn provided_window(&self) -> Result<Option<WindowId>, CoreError> {
+        let Some(provider) = self.session.window_provider() else {
+            return Ok(None);
+        };
+        let Some(scope) = self.scope()? else {
+            return Ok(None);
+        };
+        let Some(context) = scope.context_id.as_ref() else {
+            return Ok(None);
+        };
+        let Some(window) = provider.window_for_profile(context.as_str()).await else {
+            return Ok(None);
+        };
+        Ok(self.validate_window(window).await.ok().map(|()| window))
+    }
+    // neo-local
+    /// Refuses a front move on a window the host made for agents.
+    pub(super) fn refuse_agent_front(&self, window: Option<WindowId>) -> Result<(), CoreError> {
+        if let (Some(provider), Some(window)) = (self.session.window_provider(), window)
+            && provider.is_agent_window(window)
+        {
+            return Err(TargetError::AgentWindowInBackground(window).into());
+        }
+        Ok(())
+    }
+    // neo-local
+    /// Refuses to close the host's shared agent window.
+    pub(super) fn refuse_shared_close(&self, window: WindowId) -> Result<(), CoreError> {
+        if let Some(provider) = self.session.window_provider()
+            && provider.is_provider_window(window)
+        {
+            return Err(TargetError::SharedWindow(window).into());
+        }
+        Ok(())
+    }
     pub async fn create_window(&self) -> Result<WindowInfo, CoreError> {
         if self.epoch_guard()?.is_none() {
-            return self.session.windows.create().await;
+            let created = self.session.windows.create().await?;
+            // neo-local
+            if let Some(provider) = self.session.window_provider() {
+                provider.window_created_for_agent(WindowId(created.window_id));
+            }
+            return Ok(created);
         }
         let result = self.cdp("Browser.createWindow", json!({}), None).await?;
         decode(result["window"].clone())
     }
     pub async fn close_window(&self, w: WindowId) -> Result<(), CoreError> {
+        self.refuse_shared_close(w)?;
         if self.epoch_guard()?.is_none() {
             return self.session.windows.close(w).await;
         }
@@ -1813,6 +1869,10 @@ impl BrowserView {
                 .page_for_session(session)
                 .await
                 .ok_or_else(|| cdp_policy::unsupported(method))?;
+            // neo-local
+            if method == "Page.bringToFront" {
+                self.refuse_agent_front(page.window_id)?;
+            }
             let admitted = self.page_session(page.page_id).await?;
             if &admitted.session_id != session {
                 return Err(cdp_policy::unsupported(method));

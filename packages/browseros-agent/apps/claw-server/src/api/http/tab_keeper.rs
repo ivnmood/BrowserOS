@@ -5,15 +5,14 @@
 use super::error;
 use crate::{
     AppState,
-    config::TabKeeperMode,
     error::{CanonicalError, RequestId},
     services::tab_keeper::admin::AdminError,
 };
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
-    response::Html,
+    http::{StatusCode, header},
+    response::{Html, IntoResponse},
     routing::{get, post},
 };
 use browseros_core::BrowserSession;
@@ -32,8 +31,15 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/tab-keeper/unload-others", post(unload_others))
 }
 
-async fn page() -> Html<&'static str> {
-    Html(PAGE)
+// neo-local: the page must not be framed, or another site could click its buttons.
+async fn page() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        Html(PAGE),
+    )
 }
 
 async fn browser(
@@ -57,6 +63,15 @@ fn admin_error(request_id: &RequestId, error_value: AdminError) -> CanonicalErro
             StatusCode::CONFLICT,
             "tab_keeper_off",
             "the tab keeper is off",
+        ),
+        // neo-local
+        AdminError::NotOn(mode) => error(
+            request_id,
+            StatusCode::CONFLICT,
+            "tab_keeper_not_on",
+            &format!(
+                "the tab keeper is in {mode} mode and changes nothing in the browser; set tab_keeper to on to use this"
+            ),
         ),
         AdminError::NotFound(message) => {
             error(request_id, StatusCode::NOT_FOUND, "not_found", &message)
@@ -104,9 +119,10 @@ async fn restore(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, CanonicalError> {
-    if state.tab_keeper.mode() == TabKeeperMode::Off {
-        return Err(admin_error(&request_id, AdminError::Off));
-    }
+    state
+        .tab_keeper
+        .require_on()
+        .map_err(|e| admin_error(&request_id, e))?;
     let session = browser(&state, &request_id).await?;
     state
         .tab_keeper
@@ -127,9 +143,10 @@ async fn unload_others(
     State(state): State<AppState>,
     Json(body): Json<UnloadBody>,
 ) -> Result<Json<Value>, CanonicalError> {
-    if state.tab_keeper.mode() == TabKeeperMode::Off {
-        return Err(admin_error(&request_id, AdminError::Off));
-    }
+    state
+        .tab_keeper
+        .require_on()
+        .map_err(|e| admin_error(&request_id, e))?;
     let session = browser(&state, &request_id).await?;
     state
         .tab_keeper

@@ -676,8 +676,14 @@ impl BrowserView {
                         None => page.window_id.ok_or_else(|| unsupported(method))?,
                     };
                     self.validate_window(window).await?;
+                    // neo-local
+                    self.refuse_agent_front(Some(window))?;
                     admission.windows.push(window);
                     params["windowId"] = json!(window.0);
+                }
+                // neo-local: activating a tab of an agent window brings the window forward.
+                if method == "Browser.activateTab" {
+                    self.refuse_agent_front(page.window_id)?;
                 }
                 admission.tabs.push(page);
             }
@@ -705,10 +711,7 @@ impl BrowserView {
             "Browser.createTab" => {
                 self.inject_context(method, &mut params)?;
                 let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
-                if params.get("windowId").is_none()
-                    && scope.placement_window.is_none()
-                    && scope.source == super::TargetSource::Default
-                {
+                if params.get("windowId").is_none() && scope.placement_window.is_none() {
                     // Supply only the placement; every other argument the caller passed stays.
                     params["windowId"] = json!(Box::pin(self.create_default_window()).await?.0);
                 }
@@ -730,6 +733,39 @@ impl BrowserView {
                     return Err(unsupported(method));
                 }
                 self.inject_context(method, &mut params)?;
+                // neo-local: a profile with none of the person's windows gets the host's agent
+                // window, not a new one. The reply has the shape of createWindow's.
+                if let Some(window) = self.provided_window().await? {
+                    let listed = self
+                        .send_at_capture("Browser.getWindows", json!({}), None)
+                        .await?;
+                    if let Some(entry) = listed["windows"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|w| w["windowId"].as_i64() == Some(window.0))
+                    {
+                        // The window is shared, so the caller gets a tab of its own in it:
+                        // the tab just created, as `activeTabId` and as `tab`. Never the
+                        // window's active tab, which may be another agent's.
+                        let url = params["url"]
+                            .as_str()
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or(crate::pages::BLANK_URL);
+                        let made = self
+                            .send_at_capture(
+                                "Browser.createTab",
+                                json!({"url":url,"windowId":window.0,"background":true}),
+                                None,
+                            )
+                            .await?;
+                        let mut entry = entry.clone();
+                        if let Some(id) = made["tab"]["tabId"].as_i64() {
+                            entry["activeTabId"] = json!(id);
+                        }
+                        return Ok(json!({"window": entry, "tab": made["tab"]}));
+                    }
+                }
                 params["windowType"] = json!("normal");
             }
             "Browser.closeWindow" | "Browser.activateWindow" | "Browser.setWindowVisibility" => {
@@ -739,6 +775,12 @@ impl BrowserView {
                         .ok_or_else(|| unsupported(method))?,
                 );
                 self.validate_window(window).await?;
+                // neo-local
+                if method == "Browser.closeWindow" {
+                    self.refuse_shared_close(window)?;
+                } else {
+                    self.refuse_agent_front(Some(window))?;
+                }
                 admission.windows.push(window);
             }
             "Browser.createTabGroup" | "Browser.addTabsToGroup" | "Browser.removeTabsFromGroup" => {
@@ -943,6 +985,10 @@ impl BrowserView {
                     .map(WindowId)
                     .ok_or_else(|| unsupported(method))?;
                 self.validate_window(window).await?;
+                // neo-local: a window opened for an agent
+                if let Some(provider) = self.session.window_provider() {
+                    provider.window_created_for_agent(window);
+                }
             }
             "Browser.createTabGroup"
             | "Browser.addTabsToGroup"
@@ -995,11 +1041,16 @@ impl BrowserView {
                 options["bounds"] = Value::Object(bounds);
             }
             let window = Box::pin(self.scoped_root_cdp("Browser.createWindow", options)).await?;
-            Box::pin(self.scoped_root_cdp(
-                "Browser.getActiveTab",
-                json!({"windowId":window["window"]["windowId"]}),
-            ))
-            .await?
+            // neo-local: a shared agent window answers with the tab just made for this caller.
+            if window["tab"].is_object() {
+                json!({"tab": window["tab"]})
+            } else {
+                Box::pin(self.scoped_root_cdp(
+                    "Browser.getActiveTab",
+                    json!({"windowId":window["window"]["windowId"]}),
+                ))
+                .await?
+            }
         } else {
             if ["left", "top", "width", "height", "windowState"]
                 .iter()

@@ -146,6 +146,16 @@ pub enum TargetError {
     PinnedWindowClosed(WindowId),
     #[error("pinned_window_restricts: clear the strict pin before creating a window")]
     PinnedRestricts,
+    // neo-local
+    #[error(
+        "shared_window: window {0} is shared by agents and closes by itself when no agent tabs are left"
+    )]
+    SharedWindow(WindowId),
+    // neo-local
+    #[error(
+        "agent_window_stays_in_the_background: window {0} is an agent window and is never brought to the front"
+    )]
+    AgentWindowInBackground(WindowId),
     #[error("window_ineligible: {0}")]
     WindowIneligible(WindowId),
     #[error("window_out_of_scope: {0}")]

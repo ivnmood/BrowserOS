@@ -269,6 +269,17 @@ impl AppState {
             tab_registry.clone(),
             config.native.capabilities,
         );
+        // neo-local
+        {
+            let keeper = tab_keeper.clone();
+            browser.set_window_provider_factory(Arc::new(move |session| {
+                Arc::new(crate::services::tab_keeper::agent::KeeperWindows {
+                    keeper: keeper.clone(),
+                    session,
+                })
+            }));
+        }
+        tab_keeper.set_session_tabs(session_tabs.clone());
         let live_recordings = LiveRecordingBus::new();
         let recording_ingest = RecordingIngestService::new(
             recordings.clone(),

@@ -78,7 +78,7 @@ const SAVE_SKILL_DESCRIPTION: &str = "When you finish a repeatable browser task 
 pub(super) const MARK_SKILL_RUN_TOOL_NAME: &str = "mark_skill_run";
 const MARK_SKILL_RUN_DESCRIPTION: &str = "Mark this browser session as a run of a saved skill so BrowserOS neo records the run and its cost once the session ends. Call this once, at the start, when you are running a skill, with the skill's name.";
 pub(super) const REQUEST_HELP_TOOL_NAME: &str = "request_human_help";
-const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a page when you hit something only a person can do: a sign-in, a one-time code, a captcha, an account choice, or an approval you should not make yourself. Pass `page` (the id of the page that needs the person, the same number you use with snapshot and act) a short `reason` (what you need) and `instructions` (numbered steps for the person, in the language the user writes to you in: say exactly what to click or type, translate any on-page text, and say how to finish). Also repeat the same steps in your chat reply to the user. Optionally pass `details` (what the human should know), a `resumeHint` (what you will do after, so the human knows the task continues), and a `kind` (login, captcha, approval, other). This blocks for a short while and returns a status. If the status is \"waiting\", call await_human_help to keep waiting; do nothing else on the page until the status is \"resolved\". The cockpit shows your request so a human can take over that tab and hand control back.";
+const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a page when you hit something only a person can do: a sign-in, a one-time code, a captcha, an account choice, or an approval you should not make yourself. Pass `page` (the id of the page that needs the person, the same number you use with snapshot and act) a short `reason` (what you need) and `instructions` (numbered steps for the person, in the language the user writes to you in: say exactly what to click or type, translate any on-page text, and say how to finish). Also repeat the same steps in your chat reply to the user. Optionally pass `details` (what the human should know), a `resumeHint` (what you will do after, so the human knows the task continues), and a `kind` (login, captcha, approval, other). This blocks for a short while and returns a status. If the status is \"waiting\", call await_human_help to keep waiting; do nothing else on the page until the status is \"resolved\". The cockpit shows your request so a human can take over that tab and hand control back. If another captcha appears right after one was solved, call request_human_help again on the same page: the server treats it as a continuation of the same help (no new alert)."; // neo-local
 pub(super) const AWAIT_HELP_TOOL_NAME: &str = "await_human_help";
 const AWAIT_HELP_DESCRIPTION: &str = "Keep waiting on an open human-help request. Call this repeatedly after request_human_help until the status is \"resolved\" (the human handed control back), \"cancelled\" (the run was stopped), or \"timed_out\" (no human responded in time). Do nothing else on the page while waiting.";
 /// For an agent whose cached tool list still offers request_human_help after the user turned
@@ -686,7 +686,13 @@ impl ClawMcpService {
             .and_then(Value::as_str)
             == Some("waiting");
         if waiting && !result.is_error.unwrap_or(false) {
-            super::neo_local_guards::add_note(&mut result, HELP_TELL_USER_NOTE);
+            // neo-local: a continuation is the same help the person is already looking at.
+            let note = if entry.is_continuation() {
+                HELP_CONTINUATION_NOTE
+            } else {
+                HELP_TELL_USER_NOTE
+            };
+            super::neo_local_guards::add_note(&mut result, note);
         }
         result
     }
@@ -2130,6 +2136,12 @@ fn help_kind_from_str(value: &str) -> Option<HelpRequestKind> {
 const HELP_TELL_USER_NOTE: &str =
     "Tell the user these steps in your chat now, in their language, if you have not already.";
 
+// neo-local: replaces the note above when the request continues a captcha series.
+const HELP_CONTINUATION_NOTE: &str = "This continues the user's previous help on this page; they are already looking at it. In chat, give only the new step in one short line (what to click, translated), then call await_human_help.";
+
+// neo-local
+const HELP_SUPERSEDED_TEXT: &str = "This request was replaced by your newer request on another page; wait on that one with await_human_help.";
+
 const HELP_INSTRUCTIONS_MIN_CHARS: usize = 12;
 
 const HELP_INSTRUCTIONS_REQUIRED: &str = "request_human_help: \"instructions\" is required: numbered steps in the user's language that say exactly what to click or type and how to finish. Translate any foreign text on the page (read it with snapshot or a screenshot first).";
@@ -2170,6 +2182,11 @@ fn help_wait_result(request_id: &str, outcome: HelpWaitOutcome) -> ToolResult {
             Some(
                 json!({ "status": "waiting", "requestId": request_id, "elapsedSeconds": elapsed_seconds }),
             ),
+        ),
+        // neo-local: the agent's newer request on another page took over.
+        HelpWaitOutcome::Superseded => ToolResult::text(
+            HELP_SUPERSEDED_TEXT,
+            Some(json!({ "status": "superseded", "requestId": request_id })),
         ),
         HelpWaitOutcome::Cancelled => ToolResult::text(
             "The human-help wait was stopped. Do not continue this task.",
@@ -3847,6 +3864,17 @@ mod tests {
         assert!(names.contains(&"request_human_help".to_string()));
         assert!(names.contains(&"await_human_help".to_string()));
         Ok(())
+    }
+
+    // neo-local
+    #[test]
+    fn human_help_superseded_outcome_maps_to_its_own_status() {
+        let result = help_wait_result("r1", HelpWaitOutcome::Superseded).into_call_tool_result();
+        let data = result.structured_content.as_ref().unwrap();
+        assert_eq!(data["status"], "superseded");
+        let text = text_of(&result);
+        assert!(text.contains("replaced by your newer request"));
+        assert!(!text.contains("Do not continue"));
     }
 
     #[tokio::test]

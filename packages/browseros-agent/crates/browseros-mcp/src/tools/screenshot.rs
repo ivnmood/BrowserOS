@@ -10,12 +10,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const DEFAULT_SCREENSHOT_QUALITY: i64 = 80;
+// neo-local: last sentence.
 const DESCRIPTION: &str = "\
 Capture a screenshot of the page, returned inline. \
 Defaults to JPEG quality 80 at the current CSS viewport, one image pixel per CSS pixel, \
 so a point in the image is the point click_at takes; scale \"device\" keeps the display's \
 pixel density (2x on Retina) instead. fullPage keeps device density. \
-prefer snapshot for structure/actions.";
+prefer snapshot for structure/actions. \
+The image comes back to you; do not write your own OCR or image-processing scripts for it, and if you cannot see it, ask the person to read it.";
 
 /// Image pixels per CSS pixel for a viewport capture.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]

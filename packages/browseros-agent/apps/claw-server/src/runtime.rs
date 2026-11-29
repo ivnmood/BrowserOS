@@ -77,7 +77,8 @@ impl AppRuntime {
                     crate::services::help_notify::start(
                         state.browser.clone(),
                         state.help.clone(),
-                        state.config.local_server_url(),
+                        // neo-local: the proxy port survives a server restart; the server's own port does not.
+                        state.config.public_base_url(),
                         shutdown.child_token(),
                     )
                 },

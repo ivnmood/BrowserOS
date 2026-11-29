@@ -64,20 +64,33 @@ pub async fn attach(
     })
 }
 
-/// Attaches, evaluates `expression` within `timeout`, and detaches.
+// neo-local
+/// Attaches, evaluates `expression`, and detaches, all within `timeout`.
+///
+/// The attach runs in its own task. When the timeout or a cancel gives up on it while it is still
+/// attaching, it finishes on its own and the attachment it gets is dropped, which detaches that
+/// session, so no debugger session is left on the worker.
 pub async fn eval_in_worker(
     browser: &Arc<BrowserSession>,
     target_id: &str,
     expression: String,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let attachment = attach(browser, target_id).await?;
-    let result = tokio::time::timeout(timeout, evaluate(browser, attachment.session(), expression))
+    let attaching = {
+        let browser = browser.clone();
+        let target_id = target_id.to_string();
+        tokio::spawn(async move { attach(&browser, &target_id).await })
+    };
+    let run = async {
+        let attachment = attaching.await.map_err(|e| e.to_string())??;
+        let result = evaluate(browser, attachment.session(), expression).await;
+        attachment.detach().await;
+        result
+    };
+    tokio::time::timeout(timeout, run)
         .await
         .map_err(|_| "extension worker evaluation timed out".to_string())
-        .and_then(|result| result);
-    attachment.detach().await;
-    result
+        .and_then(|result| result)
 }
 
 pub async fn evaluate(

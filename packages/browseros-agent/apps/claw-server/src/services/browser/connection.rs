@@ -38,6 +38,16 @@ pub struct BrowserLinkStatus {
     pub ever_connected: bool,
 }
 
+/// Builds the window provider of a new session from a weak handle to it.
+// neo-local
+pub type WindowProviderFactory = Arc<
+    dyn Fn(
+            std::sync::Weak<browseros_core::BrowserSession>,
+        ) -> Arc<dyn browseros_core::WindowProvider>
+        + Send
+        + Sync,
+>;
+
 pub struct BrowserService {
     cdp_port: u16,
     /// Launch-config identity of the browser on `cdp_port`, copied into every session this
@@ -51,6 +61,8 @@ pub struct BrowserService {
     /// than this service keeping a second copy of that answer.
     client: Arc<RwLock<Option<CdpClient>>>,
     tab_registry: Arc<TabRegistry>,
+    // neo-local: makes the window provider each new session gets (the tab keeper's).
+    window_providers: std::sync::OnceLock<WindowProviderFactory>,
     cancel: CancellationToken,
 }
 
@@ -77,8 +89,16 @@ impl BrowserService {
             session: Arc::new(RwLock::new(None)),
             client: Arc::new(RwLock::new(None)),
             tab_registry,
+            window_providers: std::sync::OnceLock::new(),
             cancel: CancellationToken::new(),
         })
+    }
+
+    // neo-local
+    /// Sessions made after this call get the provider `factory` returns for them. The factory
+    /// receives a weak handle to the session, so the provider does not keep it alive.
+    pub fn set_window_provider_factory(&self, factory: WindowProviderFactory) {
+        let _ = self.window_providers.set(factory);
     }
 
     pub fn start(self: &Arc<Self>) -> JoinHandle<()> {
@@ -195,6 +215,10 @@ impl BrowserService {
             self.native,
             AccessibilityDomain::Enabled,
         );
+        // neo-local
+        if let Some(factory) = self.window_providers.get() {
+            session.set_window_provider(Some(factory(Arc::downgrade(&session))));
+        }
         if let Err(error) = self
             .tab_registry
             .observe_session(session.clone(), epoch)

@@ -17,6 +17,9 @@ use std::{collections::BTreeSet, sync::Arc};
 pub enum AdminError {
     /// The tab keeper is `off`.
     Off,
+    // neo-local
+    /// The tab keeper is in `shadow` mode, which changes nothing in the browser. Carries the mode.
+    NotOn(&'static str),
     NotFound(String),
     /// The browser or the profile cannot be reached right now.
     Unavailable(String),
@@ -43,6 +46,17 @@ fn summary(stored: &StoredSnapshot) -> Value {
 }
 
 impl TabKeeper {
+    // neo-local
+    /// Restore and unload change the browser, so they run only in `on` mode. `shadow` never
+    /// changes the browser, not even when the person asks over HTTP.
+    pub fn require_on(&self) -> Result<(), AdminError> {
+        match self.mode {
+            TabKeeperMode::On => Ok(()),
+            TabKeeperMode::Off => Err(AdminError::Off),
+            TabKeeperMode::Shadow => Err(AdminError::NotOn(self.mode.as_str())),
+        }
+    }
+
     /// Mode, last snapshot per profile, bridge status per profile, counters and the last error.
     pub async fn state_json(&self, session: Option<&Arc<BrowserSession>>) -> Value {
         let mut workers: Option<BTreeSet<String>> = None;
@@ -129,9 +143,7 @@ impl TabKeeper {
         session: &Arc<BrowserSession>,
         id: i64,
     ) -> Result<Value, AdminError> {
-        if self.mode == TabKeeperMode::Off {
-            return Err(AdminError::Off);
-        }
+        self.require_on()?;
         let stored = self
             .store
             .get(id)
@@ -165,9 +177,7 @@ impl TabKeeper {
         session: &Arc<BrowserSession>,
         window_id: i64,
     ) -> Result<Value, AdminError> {
-        if self.mode == TabKeeperMode::Off {
-            return Err(AdminError::Off);
-        }
+        self.require_on()?;
         let tabs = session
             .cdp("Browser.getTabs", json!({"windowId": window_id}), None)
             .await
@@ -236,6 +246,26 @@ mod tests {
         assert_eq!(exprs.len(), 2);
         assert!(exprs[0].contains("chrome.tabs.discard(2)"));
         assert!(exprs[1].contains("chrome.tabs.discard(3)"));
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn shadow_mode_refuses_actions_and_sends_nothing() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(dir.path().join("browserclaw.sqlite")).await?;
+        let keeper = TabKeeper::new(TabKeeperMode::Shadow, TabSnapshotsRepository::new(db));
+        let cdp = MockCdp::new(Vec::new(), json!(null));
+        let session = cdp.session();
+        assert!(matches!(
+            keeper.unload_others(&session, 1).await,
+            Err(AdminError::NotOn("shadow"))
+        ));
+        assert!(matches!(
+            keeper.restore_snapshot(&session, 1).await,
+            Err(AdminError::NotOn("shadow"))
+        ));
+        assert!(cdp.methods().is_empty());
         Ok(())
     }
 
