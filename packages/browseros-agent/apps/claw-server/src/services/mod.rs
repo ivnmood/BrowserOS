@@ -15,6 +15,8 @@ pub mod flow;
 pub mod harness;
 pub mod harness_skills;
 pub mod help;
+// neo-local
+pub mod help_notify;
 pub mod helpers;
 pub mod neo;
 pub mod page_hold;
@@ -30,6 +32,8 @@ pub mod skill_draft;
 pub mod skill_runs;
 pub mod skills;
 pub mod tab_cleanup;
+// neo-local
+pub mod tab_keeper;
 pub mod tool_usage;
 pub mod ultrafast_meter;
 

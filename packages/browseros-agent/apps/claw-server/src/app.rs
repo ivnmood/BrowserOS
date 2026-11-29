@@ -84,6 +84,8 @@ pub struct AppState {
     pub page_hold: Arc<PageHoldService>,
     pub claude_desktop: Arc<crate::services::claude_desktop::ClaudeDesktop>,
     pub extension_updates: Arc<crate::services::extension_updates::ExtensionUpdates>,
+    // neo-local
+    pub tab_keeper: Arc<crate::services::tab_keeper::TabKeeper>,
     /// ultrafast. Without a billing gateway in this build it reads as no plan and refuses the rest.
     pub billing: Arc<crate::services::billing::Billing>,
     /// The decisions worker pursue reaches the decision model and the writer through.
@@ -197,6 +199,15 @@ impl AppState {
         ));
         let tool_calls_daily = Arc::new(
             crate::db::tool_calls_daily::ToolCallsDailyRepository::new(database.clone()),
+        );
+        // neo-local: a hosted server never runs the tab keeper.
+        let tab_keeper = crate::services::tab_keeper::TabKeeper::new(
+            if config.mode.is_hosted() {
+                crate::config::TabKeeperMode::Off
+            } else {
+                config.behavior.tab_keeper
+            },
+            crate::db::tab_snapshots::TabSnapshotsRepository::new(database.clone()),
         );
         let ultrafast_ledger = Arc::new(crate::db::ultrafast_ledger::UltrafastLedger::new(
             database.clone(),
@@ -386,6 +397,8 @@ impl AppState {
             page_hold,
             claude_desktop,
             extension_updates: Arc::default(),
+            // neo-local
+            tab_keeper,
             billing,
             decisions,
             plan_offer: None,

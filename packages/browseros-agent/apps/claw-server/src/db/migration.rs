@@ -38,6 +38,8 @@ impl MigratorTrait for Migrator {
             Box::new(m0029_add_skill_drafts::Migration),
             Box::new(m0030_add_inputs_json_to_skills::Migration),
             Box::new(m0031_index_source_session_id_on_skills::Migration),
+            // neo-local
+            Box::new(m0032_add_tab_snapshots::Migration),
         ]
     }
 }
@@ -3234,6 +3236,63 @@ mod m0031_index_source_session_id_on_skills {
             manager
                 .get_connection()
                 .execute_unprepared("DROP INDEX IF EXISTS idx_skills_history_source_session")
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+// neo-local
+mod m0032_add_tab_snapshots {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m0032_add_tab_snapshots"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            // The tab keeper's saved windows: one `current` row and a short `history` per browser
+            // profile, plus its bookkeeping (when history was last pushed).
+            let connection = manager.get_connection();
+            connection
+                .execute_unprepared(
+                    "CREATE TABLE IF NOT EXISTS tab_snapshots ( \
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                     profile_key TEXT NOT NULL, \
+                     kind TEXT NOT NULL, \
+                     taken_at_ms INTEGER NOT NULL, \
+                     json TEXT NOT NULL)",
+                )
+                .await?;
+            connection
+                .execute_unprepared(
+                    "CREATE INDEX IF NOT EXISTS idx_tab_snapshots_profile_kind \
+                     ON tab_snapshots (profile_key, kind, taken_at_ms)",
+                )
+                .await?;
+            connection
+                .execute_unprepared(
+                    "CREATE TABLE IF NOT EXISTS tab_keeper_meta ( \
+                     key TEXT PRIMARY KEY NOT NULL, \
+                     value TEXT NOT NULL)",
+                )
+                .await?;
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            let connection = manager.get_connection();
+            connection
+                .execute_unprepared("DROP TABLE IF EXISTS tab_keeper_meta")
+                .await?;
+            connection
+                .execute_unprepared("DROP TABLE IF EXISTS tab_snapshots")
                 .await?;
             Ok(())
         }

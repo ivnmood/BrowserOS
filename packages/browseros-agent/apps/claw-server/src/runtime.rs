@@ -61,6 +61,27 @@ impl AppRuntime {
                     shutdown.child_token(),
                 ),
             },
+            // neo-local
+            BackgroundTask {
+                name: "tab keeper",
+                handle: state
+                    .tab_keeper
+                    .start(state.browser.clone(), shutdown.child_token()),
+            },
+            // neo-local: desktop only; hosted has no per-profile notifications.
+            BackgroundTask {
+                name: "help notification owner check",
+                handle: if state.config.mode.is_hosted() {
+                    tokio::spawn(async {})
+                } else {
+                    crate::services::help_notify::start(
+                        state.browser.clone(),
+                        state.help.clone(),
+                        state.config.local_server_url(),
+                        shutdown.child_token(),
+                    )
+                },
+            },
             BackgroundTask {
                 name: "browser reconnect loop",
                 handle: state.browser.start(),

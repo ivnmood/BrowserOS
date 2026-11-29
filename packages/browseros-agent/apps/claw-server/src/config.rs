@@ -1,6 +1,6 @@
 mod behavior;
 
-pub use behavior::{Behavior, Ignored, TabGrouping};
+pub use behavior::{Behavior, Ignored, TabGrouping, TabKeeperMode}; // neo-local: TabKeeperMode
 
 use anyhow::Context;
 use browseros_core::NativeCapabilities;

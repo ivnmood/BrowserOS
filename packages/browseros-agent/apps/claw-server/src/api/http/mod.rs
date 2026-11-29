@@ -36,6 +36,8 @@ mod sessions;
 mod settings;
 mod skills;
 mod system;
+// neo-local
+mod tab_keeper;
 
 /// UTF-8 request-body ceiling enforced before recording ingest and advertised by
 /// `/api/v1/system` so the relay can reject oversized queued batches before POSTing.
@@ -43,6 +45,7 @@ pub(super) const RECORDING_INGEST_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
+        .merge(tab_keeper::routes()) // neo-local
         .route("/system/health", get(system::health))
         .route("/system/ready", get(system::ready))
         .route("/system/diagnostics", get(system::diagnostics))
@@ -70,6 +73,11 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(settings::agent).put(settings::update_agent),
         )
         .route("/api/v1/help/events", get(help_events::events))
+        // neo-local
+        .route(
+            "/api/v1/neo-local/help-owner/{request_id}",
+            get(crate::services::help_notify::owner),
+        )
         .route("/api/v1/screencasts", get(screencasts::screencasts))
         .route("/api/v1/sessions", get(sessions::list))
         .route("/api/v1/sessions/{session_id}", get(sessions::get))
@@ -292,7 +300,11 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
         || ((path == "/api/v1/extension/update-ready"
             || path == "/api/v1/screencasts"
             || is_plan_path(&path))
-            && !trusted_extension_origin(req.headers()));
+            && !trusted_extension_origin(req.headers()))
+        // neo-local
+        || (path.starts_with("/api/v1/neo-local/") && !trusted_neo_local_origin(req.headers()))
+        // neo-local: tab keeper
+        || (path.starts_with("/api/v1/tab-keeper") && !trusted_tab_keeper_origin(req.headers()));
     let span = info_span!("http_request", request_id = %request_id.0, %method, %path);
     async move {
         let start = Instant::now();
@@ -372,6 +384,17 @@ fn trusted_recording_origin(headers: &axum::http::HeaderMap) -> bool {
     }
 }
 
+// neo-local: claw-app, or a native client; never a web page.
+fn trusted_neo_local_origin(headers: &axum::http::HeaderMap) -> bool {
+    match headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(origin) => origin == BROWSERCLAW_EXTENSION_ORIGIN,
+        None => trusted_extension_origin(headers),
+    }
+}
+
 async fn route_fallback(request: Request) -> StatusCode {
     if *request.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT
@@ -407,4 +430,31 @@ fn trusted_extension_origin(headers: &axum::http::HeaderMap) -> bool {
             .is_none_or(|value| value.as_bytes() == b"none"),
         Some(_) => false,
     }
+}
+
+// neo-local
+/// The tab keeper's routes read and change the person's windows. They accept what plan paths
+/// accept (claw-app, native clients) and also their own page, which fetches same-origin: Chrome
+/// then sends `Sec-Fetch-Site: same-origin` and, on a POST, an `Origin` equal to the page's host.
+/// That page is only trusted on a loopback host, so a site that rebinds its own name to this port
+/// is still refused.
+fn trusted_tab_keeper_origin(headers: &axum::http::HeaderMap) -> bool {
+    if trusted_extension_origin(headers) {
+        return true;
+    }
+    let same_origin = headers
+        .get("sec-fetch-site")
+        .is_some_and(|value| value.as_bytes() == b"same-origin");
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let name = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']').map(|(ip, _)| ip))
+        .unwrap_or_else(|| host.rsplit_once(':').map_or(host, |(name, _)| name));
+    let loopback = matches!(name, "127.0.0.1" | "localhost" | "::1");
+    let origin_ok = headers
+        .get(header::ORIGIN)
+        .is_none_or(|origin| origin.to_str().ok() == Some(&format!("http://{host}")));
+    same_origin && loopback && origin_ok
 }

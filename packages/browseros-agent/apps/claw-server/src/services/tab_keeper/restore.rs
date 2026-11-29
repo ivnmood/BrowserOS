@@ -1,0 +1,582 @@
+// neo-local
+//! Reopens saved windows and guards against the browser's own restore doing it twice.
+
+use super::{
+    TabKeeper,
+    logic::{self, DUPLICATE_THRESHOLD},
+    snapshot::{LiveWindow, WinSnap, live_windows},
+};
+use browseros_core::BrowserSession;
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, sync::Arc};
+
+/// For five minutes after the server restores windows, a new window that overlaps one of them by
+/// 80% means the person pressed the browser's Restore: the server's copy is closed.
+pub const GUARD_MS: i64 = 5 * 60 * 1000;
+
+/// A window that holds only a new-tab page and takes the first restored window's tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reuse {
+    pub window_id: i64,
+    /// The new-tab page to close afterwards, when the window has one.
+    pub ntp_tab_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub window_ids: Vec<i64>,
+    pub tabs: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestoredWindow {
+    pub window_id: i64,
+    pub urls: Vec<String>,
+}
+
+/// What the duplicate guard watches after a restore.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestoreRecord {
+    pub profile: String,
+    pub at_ms: i64,
+    pub windows: Vec<RestoredWindow>,
+    /// Windows that existed when the restore finished. Only newer ones can be the browser's copy.
+    pub known_window_ids: BTreeSet<i64>,
+}
+
+/// Restored windows that a newer window duplicates, to close.
+#[must_use]
+pub fn duplicates_to_close(record: &RestoreRecord, live: &[LiveWindow], now_ms: i64) -> Vec<i64> {
+    if now_ms - record.at_ms > GUARD_MS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for restored in &record.windows {
+        if restored.urls.is_empty() {
+            continue;
+        }
+        let duplicated = live.iter().any(|w| {
+            w.profile_key == record.profile && !record.known_window_ids.contains(&w.window_id) && {
+                let urls = logic::countable(w.tabs.iter().map(|t| t.url.as_str()));
+                !urls.is_empty() && logic::overlap(&restored.urls, &urls) >= DUPLICATE_THRESHOLD
+            }
+        });
+        if duplicated {
+            out.push(restored.window_id);
+        }
+    }
+    out
+}
+
+fn id_of(value: &Value, path: &[&str]) -> Option<i64> {
+    let mut cur = value;
+    for key in path {
+        cur = &cur[*key];
+    }
+    cur.as_i64()
+}
+
+/// Restores `windows` of `profile` in the browser context `context`. In `dry_run` it only logs
+/// `tab_keeper would: ...`. Each tab opens in the background and is discarded at once, so nothing
+/// loads. With `reuse`, the first window's tabs go into that window and its new-tab page closes.
+pub async fn restore_windows(
+    keeper: &TabKeeper,
+    session: &Arc<BrowserSession>,
+    profile: &str,
+    context: &str,
+    windows: &[WinSnap],
+    reuse: Option<Reuse>,
+    dry_run: bool,
+) -> Result<RestoreReport, String> {
+    let mut report = RestoreReport::default();
+    let mut record_windows = Vec::new();
+    let mut reuse = reuse;
+    for window in windows {
+        // Tabs that count; browser pages like the new-tab page are not worth reopening.
+        let tabs: Vec<&super::snapshot::TabSnap> = window
+            .tabs
+            .iter()
+            .filter(|t| logic::norm_url(&t.url).is_some())
+            .collect();
+        if tabs.is_empty() {
+            continue;
+        }
+        if dry_run {
+            tracing::info!(
+                profile,
+                tabs = tabs.len(),
+                "tab_keeper would: restore a window of {} tabs",
+                tabs.len()
+            );
+            continue;
+        }
+        let reused = reuse.take();
+        let (window_id, first_tab) = match reused {
+            Some(r) => (r.window_id, None),
+            None => {
+                let created = session
+                    .cdp(
+                        "Browser.createWindow",
+                        json!({"url": tabs[0].url, "browserContextId": context}),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| format!("createWindow: {e}"))?;
+                let window_id = id_of(&created, &["window", "windowId"])
+                    .ok_or("createWindow returned no window")?;
+                let first = match id_of(&created, &["window", "activeTabId"]) {
+                    Some(id) => Some(id),
+                    None => first_tab_of(session, window_id).await,
+                };
+                (window_id, first)
+            }
+        };
+        let mut tab_ids: Vec<Option<i64>> = Vec::with_capacity(tabs.len());
+        let mut to_discard: Vec<(i64, String)> = Vec::new();
+        for (i, tab) in tabs.iter().enumerate() {
+            if i == 0 && reused.is_none() {
+                // Opened with the window, and it is the active tab, which cannot be discarded.
+                if let (true, Some(id)) = (tab.pinned, first_tab) {
+                    let _ = session
+                        .cdp("Browser.pinTab", json!({"tabId": id}), None)
+                        .await;
+                }
+                tab_ids.push(first_tab);
+                continue;
+            }
+            let created = session
+                .cdp(
+                    "Browser.createTab",
+                    json!({"url": tab.url, "windowId": window_id,
+                           "background": true, "pinned": tab.pinned}),
+                    None,
+                )
+                .await;
+            let id = match created {
+                Ok(value) => id_of(&value, &["tab", "tabId"]),
+                Err(error) => {
+                    tracing::warn!(%error, url = %tab.url, "tab keeper: could not reopen a tab");
+                    None
+                }
+            };
+            if let Some(id) = id {
+                to_discard.push((id, tab.url.clone()));
+            }
+            tab_ids.push(id);
+        }
+        for group in &window.groups {
+            let ids: Vec<i64> = tabs
+                .iter()
+                .zip(&tab_ids)
+                .filter(|(t, _)| !t.pinned && t.group_key.as_deref() == Some(group.key.as_str()))
+                .filter_map(|(_, id)| *id)
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let made = session
+                .cdp(
+                    "Browser.createTabGroup",
+                    json!({"tabIds": ids, "title": group.title}),
+                    None,
+                )
+                .await;
+            let Some(group_id) = made.ok().and_then(|v| id_of(&v, &["group", "groupId"])) else {
+                tracing::warn!(title = %group.title, "tab keeper: could not recreate a tab group");
+                continue;
+            };
+            let _ = session
+                .cdp(
+                    "Browser.updateTabGroup",
+                    json!({"groupId": group_id, "title": group.title,
+                           "color": if group.color.is_empty() { "grey" } else { group.color.as_str() },
+                           "collapsed": group.collapsed}),
+                    None,
+                )
+                .await;
+        }
+        if let Some(Reuse {
+            ntp_tab_id: Some(ntp),
+            ..
+        }) = reused
+        {
+            let _ = session
+                .cdp("Browser.closeTab", json!({"tabId": ntp}), None)
+                .await;
+        }
+        discard_committed(keeper, session, context, to_discard).await;
+        report.window_ids.push(window_id);
+        report.tabs += tabs.len();
+        record_windows.push(RestoredWindow {
+            window_id,
+            urls: logic::countable(tabs.iter().map(|t| t.url.as_str())),
+        });
+    }
+    if !report.window_ids.is_empty() {
+        keeper
+            .stats()
+            .restored
+            .fetch_add(report.tabs as u64, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            profile,
+            windows = report.window_ids.len(),
+            tabs = report.tabs,
+            "tab keeper: restored windows"
+        );
+        let known = live_windows(session)
+            .await
+            .map(|live| live.iter().map(|w| w.window_id).collect())
+            .unwrap_or_default();
+        keeper.record_restore(RestoreRecord {
+            profile: profile.to_string(),
+            at_ms: crate::clock::now_epoch_ms(),
+            windows: record_windows,
+            known_window_ids: known,
+        });
+    }
+    Ok(report)
+}
+
+/// Discards each tab once its navigation has committed; a tab that never commits stays loaded.
+/// A few at a time, in order.
+async fn discard_committed(
+    keeper: &TabKeeper,
+    session: &Arc<BrowserSession>,
+    context: &str,
+    tabs: Vec<(i64, String)>,
+) {
+    use futures_util::StreamExt;
+    let timing = keeper.commit_timing();
+    futures_util::stream::iter(tabs)
+        .map(|(id, url)| async move {
+            if !super::commit::wait_committed(session, id, timing).await {
+                tracing::warn!(tab_id = id, %url, "tab keeper: a restored tab never committed; leaving it loaded");
+                return;
+            }
+            match keeper.bridge().discard(session, context, id).await {
+                Ok(true) => {
+                    keeper.stats().discarded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(error) => tracing::debug!(%error, "tab keeper: could not discard a restored tab"),
+            }
+        })
+        .buffered(8)
+        .collect::<Vec<()>>()
+        .await;
+}
+
+async fn first_tab_of(session: &BrowserSession, window_id: i64) -> Option<i64> {
+    let tabs = session
+        .cdp("Browser.getTabs", json!({"windowId": window_id}), None)
+        .await
+        .ok()?;
+    tabs["tabs"].as_array()?.first()?["tabId"].as_i64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        bridge::{CLAW_EXTENSION_ID, mock::MockCdp},
+        snapshot::{GroupSnap, LiveTab, TabSnap},
+    };
+    use super::*;
+    use crate::{
+        config::TabKeeperMode,
+        db::{Database, tab_snapshots::TabSnapshotsRepository},
+    };
+    use tempfile::tempdir;
+
+    async fn keeper(dir: &std::path::Path, mode: TabKeeperMode) -> anyhow::Result<Arc<TabKeeper>> {
+        let db = Database::open(dir.join("browserclaw.sqlite")).await?;
+        Ok(TabKeeper::new(mode, TabSnapshotsRepository::new(db)))
+    }
+
+    fn tab(url: &str, pinned: bool, group: Option<&str>) -> TabSnap {
+        TabSnap {
+            url: url.into(),
+            title: String::new(),
+            pinned,
+            group_key: group.map(str::to_string),
+        }
+    }
+
+    fn window() -> WinSnap {
+        WinSnap {
+            focused: true,
+            tabs: vec![
+                tab("https://a.com/", true, None),
+                tab("https://b.com/", false, Some("g1")),
+                tab("chrome://newtab/", false, None),
+                tab("https://c.com/", false, Some("g1")),
+                tab("https://d.com/", false, None),
+            ],
+            groups: vec![GroupSnap {
+                key: "g1".into(),
+                title: "claude/x".into(),
+                color: "blue".into(),
+                collapsed: true,
+            }],
+        }
+    }
+
+    fn mock() -> Arc<MockCdp> {
+        MockCdp::new(
+            vec![serde_json::json!({"type":"service_worker","targetId":"w",
+                "url":format!("chrome-extension://{CLAW_EXTENSION_ID}/b.js"),
+                "browserContextId":"ctx"})],
+            serde_json::json!(true),
+        )
+    }
+
+    const OF_INTEREST: [&str; 8] = [
+        "Browser.createWindow",
+        "Browser.createTab",
+        "Browser.pinTab",
+        "Browser.createTabGroup",
+        "Browser.updateTabGroup",
+        "Browser.closeTab",
+        "Browser.closeWindow",
+        "Runtime.evaluate",
+    ];
+
+    fn trace(cdp: &MockCdp) -> Vec<String> {
+        cdp.calls_of(&OF_INTEREST)
+            .into_iter()
+            .map(|(m, p)| match m.as_str() {
+                "Runtime.evaluate" => "discard".to_string(),
+                "Browser.createTab" => format!("createTab {}", p["url"].as_str().unwrap_or("")),
+                "Browser.createWindow" => {
+                    format!("createWindow {}", p["url"].as_str().unwrap_or(""))
+                }
+                _ => m.trim_start_matches("Browser.").to_string(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn restore_creates_window_tabs_then_groups_and_discards_each_tab() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::On).await?;
+        let cdp = mock();
+        let session = cdp.session();
+        let report = restore_windows(
+            &keeper,
+            &session,
+            "Default",
+            "ctx",
+            &[window()],
+            None,
+            false,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(report.tabs, 4);
+        assert_eq!(report.window_ids.len(), 1);
+        assert_eq!(
+            trace(&cdp),
+            [
+                "createWindow https://a.com/",
+                "pinTab",
+                "createTab https://b.com/",
+                "createTab https://c.com/",
+                "createTab https://d.com/",
+                "createTabGroup",
+                "updateTabGroup",
+                "discard",
+                "discard",
+                "discard",
+            ]
+        );
+        let group = cdp.calls_of(&["Browser.updateTabGroup"]);
+        assert_eq!(group[0].1["title"], "claude/x");
+        assert_eq!(group[0].1["collapsed"], true);
+        let create = cdp.calls_of(&["Browser.createWindow"]);
+        assert_eq!(create[0].1["browserContextId"], "ctx");
+        let tabs = cdp.calls_of(&["Browser.createTab"]);
+        assert_eq!(tabs[0].1["background"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_into_an_ntp_window_reuses_it_and_closes_the_ntp() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::On).await?;
+        let cdp = mock();
+        let session = cdp.session();
+        let reuse = Reuse {
+            window_id: 7,
+            ntp_tab_id: Some(70),
+        };
+        let one = WinSnap {
+            tabs: vec![tab("https://a.com/", false, None)],
+            ..WinSnap::default()
+        };
+        restore_windows(
+            &keeper,
+            &session,
+            "Default",
+            "ctx",
+            &[one],
+            Some(reuse),
+            false,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            trace(&cdp),
+            ["createTab https://a.com/", "closeTab", "discard"]
+        );
+        assert_eq!(cdp.calls_of(&["Browser.closeTab"])[0].1["tabId"], 70);
+        Ok(())
+    }
+
+    fn one_tab_window() -> WinSnap {
+        WinSnap {
+            tabs: vec![
+                tab("https://a.com/", false, None),
+                tab("https://b.com/", false, None),
+            ],
+            ..WinSnap::default()
+        }
+    }
+
+    fn fast(keeper: &TabKeeper) {
+        keeper.set_commit_timing(super::super::commit::CommitTiming {
+            poll: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(30),
+        });
+    }
+
+    #[tokio::test]
+    async fn a_tab_is_discarded_only_after_its_navigation_commits() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::On).await?;
+        fast(&keeper);
+        let cdp = mock();
+        // The restored tab has no URL, then a blank page, then commits.
+        cdp.set_sequence(
+            "Browser.getTabInfo",
+            vec![
+                serde_json::json!({"tab":{"url":""}}),
+                serde_json::json!({"tab":{"url":"about:blank"}}),
+                serde_json::json!({"tab":{"url":"https://b.com/"}}),
+            ],
+        );
+        let session = cdp.session();
+        restore_windows(
+            &keeper,
+            &session,
+            "Default",
+            "ctx",
+            &[one_tab_window()],
+            None,
+            false,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let calls = cdp.calls_of(&["Browser.getTabInfo", "Runtime.evaluate"]);
+        let first_discard = calls.iter().position(|(m, _)| m == "Runtime.evaluate");
+        let polls_before = calls
+            .iter()
+            .take(first_discard.unwrap_or(0))
+            .filter(|(m, _)| m == "Browser.getTabInfo")
+            .count();
+        assert!(
+            first_discard.is_some(),
+            "the tab is discarded once committed"
+        );
+        assert_eq!(polls_before, 3, "it polled until the URL committed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_never_commits_is_left_loaded() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::On).await?;
+        fast(&keeper);
+        let cdp = mock();
+        cdp.set_sequence(
+            "Browser.getTabInfo",
+            vec![serde_json::json!({"tab":{"url":""}})],
+        );
+        let session = cdp.session();
+        restore_windows(
+            &keeper,
+            &session,
+            "Default",
+            "ctx",
+            &[one_tab_window()],
+            None,
+            false,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        assert!(cdp.expressions().is_empty(), "nothing was discarded");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dry_run_restore_sends_no_browser_call() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::Shadow).await?;
+        let cdp = mock();
+        let session = cdp.session();
+        let report = restore_windows(&keeper, &session, "Default", "ctx", &[window()], None, true)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(report, RestoreReport::default());
+        assert!(cdp.methods().is_empty());
+        Ok(())
+    }
+
+    fn live(window_id: i64, urls: &[&str]) -> LiveWindow {
+        LiveWindow {
+            window_id,
+            profile_key: "Default".into(),
+            profile_name: "Default".into(),
+            context_id: None,
+            focused: false,
+            tabs: urls
+                .iter()
+                .enumerate()
+                .map(|(i, u)| LiveTab {
+                    tab_id: i as i64,
+                    window_id,
+                    url: (*u).into(),
+                    active: false,
+                    pinned: false,
+                    group_id: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn duplicate_guard_closes_the_servers_copy_of_a_window_the_browser_restored() {
+        let urls: Vec<String> = (0..10).map(|i| format!("https://x.com/{i}")).collect();
+        let record = RestoreRecord {
+            profile: "Default".into(),
+            at_ms: 1000,
+            windows: vec![RestoredWindow {
+                window_id: 5,
+                urls: urls.clone(),
+            }],
+            known_window_ids: BTreeSet::from([1, 5]),
+        };
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let browser_copy = live(9, &refs[..8]);
+        let partial = live(9, &refs[..7]);
+        let old = live(1, &refs);
+        assert_eq!(
+            duplicates_to_close(&record, &[old.clone(), browser_copy.clone()], 2000),
+            [5]
+        );
+        assert!(duplicates_to_close(&record, &[old.clone(), partial], 2000).is_empty());
+        assert!(duplicates_to_close(&record, &[old], 2000).is_empty());
+        assert!(
+            duplicates_to_close(&record, &[browser_copy], 1000 + GUARD_MS + 1).is_empty(),
+            "the guard lasts five minutes"
+        );
+    }
+}

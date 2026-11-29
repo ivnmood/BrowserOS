@@ -1,4 +1,6 @@
 mod connection;
+// neo-local
+pub(crate) mod extension_worker;
 mod tab_groups;
 mod tab_registry;
 

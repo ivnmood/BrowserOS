@@ -3,10 +3,15 @@
 //! when to apply it and verifies the replacement worker. No profile files or
 //! third-party extension state are read or modified by this service.
 
-use super::{browser::BrowserService, sessions::Sessions};
-use browseros_core::{BrowserSession, CoreError, PageJs, SessionId};
+use super::{
+    browser::{
+        BrowserService,
+        extension_worker::{self, evaluate},
+    },
+    sessions::Sessions,
+};
+use browseros_core::{BrowserSession, SessionId};
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, Notify},
@@ -100,47 +105,15 @@ impl ExtensionUpdates {
         now_ms: u64,
     ) -> Result<UpdateOutcome, String> {
         let _guard = self.check_lock.lock().await;
-        let targets = browser
-            .cdp("Target.getTargets", json!({}), None)
-            .await
-            .map_err(|e| e.to_string())?;
-        let prefix = format!("chrome-extension://{EXTENSION_ID}/");
-        let workers: Vec<&Value> = targets["targetInfos"]
-            .as_array()
-            .ok_or("missing targets")?
-            .iter()
-            .filter(|t| {
-                t["type"] == "service_worker"
-                    && t["url"].as_str().is_some_and(|u| u.starts_with(&prefix))
-            })
-            .collect();
+        // neo-local: worker attach/detach lives in browser::extension_worker.
+        let workers = extension_worker::list_workers(browser, EXTENSION_ID).await?;
         // Multiple profiles may expose the same extension ID. Never guess which
         // profile owns a pending update, and never start a worker just to reload it.
         if workers.len() != 1 {
             return Ok(UpdateOutcome::Deferred);
         }
-        let target = workers[0]["targetId"]
-            .as_str()
-            .ok_or("missing worker target")?;
-        let attached = browser
-            .cdp(
-                "Target.attachToTarget",
-                json!({"targetId":target,"flatten":true}),
-                None,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let session = SessionId::from(
-            attached["sessionId"]
-                .as_str()
-                .ok_or("missing attached session")?
-                .to_string(),
-        );
-        let attachment = WorkerAttachment {
-            browser: browser.clone(),
-            session: session.clone(),
-            active: true,
-        };
+        let attachment = extension_worker::attach(browser, &workers[0].target_id).await?;
+        let session = attachment.session().clone();
         let result = tokio::time::timeout(
             Duration::from_secs(12),
             self.check_attached(browser, &session, busy, now_ms),
@@ -212,59 +185,4 @@ impl ExtensionUpdates {
             Ok(UpdateOutcome::Deferred)
         }
     }
-}
-
-async fn evaluate(
-    browser: &BrowserSession,
-    session: &SessionId,
-    expression: String,
-) -> Result<Value, String> {
-    let worker = browser.protocol_session(session.clone());
-    // A service worker has one JavaScript context, which is what the page world names there.
-    match PageJs::page_world(&worker).eval_value(&expression).await {
-        Ok(result) => result
-            .value
-            .ok_or_else(|| "extension update API returned no value".into()),
-        Err(CoreError::PageScript(_)) => Err("extension update API rejected the request".into()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-/// A cancelled timeout must not strand a debugger session on the worker. Normal
-/// completion detaches synchronously; cancellation schedules the same bounded
-/// cleanup. Detaching a worker already destroyed by reload is harmless.
-struct WorkerAttachment {
-    browser: Arc<BrowserSession>,
-    session: SessionId,
-    active: bool,
-}
-impl WorkerAttachment {
-    async fn detach(mut self) {
-        detach_worker(&self.browser, &self.session).await;
-        self.active = false;
-    }
-}
-impl Drop for WorkerAttachment {
-    fn drop(&mut self) {
-        if self.active
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let browser = self.browser.clone();
-            let session = self.session.clone();
-            runtime.spawn(async move {
-                detach_worker(&browser, &session).await;
-            });
-        }
-    }
-}
-async fn detach_worker(browser: &BrowserSession, session: &SessionId) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        browser.cdp(
-            "Target.detachFromTarget",
-            json!({"sessionId":session.as_str()}),
-            None,
-        ),
-    )
-    .await;
 }

@@ -36,6 +36,8 @@ pub struct Behavior {
     /// deployment TOML cannot enable it. Use [`super::Config::serves_playwright_run`] to
     /// account for the deployment mode and whether the target builds the engine.
     pub playwright_run: bool,
+    // neo-local: tab keeper mode. Hosted servers are always off, whatever the file says.
+    pub tab_keeper: TabKeeperMode,
 }
 
 impl Behavior {
@@ -57,6 +59,35 @@ impl Behavior {
             },
             run_policy: browseros_mcp::RunPolicy::default(),
             playwright_run: false,
+            // neo-local
+            tab_keeper: match mode {
+                ServerMode::Desktop => TabKeeperMode::Shadow,
+                ServerMode::Hosted => TabKeeperMode::Off,
+            },
+        }
+    }
+}
+
+// neo-local
+/// What the tab keeper does to the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabKeeperMode {
+    /// Nothing runs.
+    Off,
+    /// Snapshots are taken and stored; every action is logged and none is taken.
+    Shadow,
+    /// Snapshots are taken and actions are taken.
+    On,
+}
+
+impl TabKeeperMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::On => "on",
         }
     }
 }
@@ -159,6 +190,15 @@ const KNOBS: &[Knob] = &[
         key: "isolated_world",
         apply: |behavior, value| {
             behavior.isolated_world = value.try_into()?;
+            Ok(())
+        },
+    },
+    // neo-local
+    Knob {
+        section: "tab_keeper",
+        key: "mode",
+        apply: |behavior, value| {
+            behavior.tab_keeper = named(value)?;
             Ok(())
         },
     },

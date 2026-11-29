@@ -248,6 +248,31 @@ impl HelpRegistry {
         }
     }
 
+    // neo-local: (request id, native tab id) of every request the cockpit would still show.
+    pub async fn open_requests(&self) -> Vec<(String, Option<i64>)> {
+        self.entries
+            .lock()
+            .await
+            .values()
+            .filter(|e| !e.resolved.load(Ordering::Acquire) && e.created.elapsed() < self.max_wait)
+            .map(|e| (e.request_id.clone(), e.browser_tab_id))
+            .collect()
+    }
+
+    // neo-local
+    pub async fn open_request(&self, request_id: &str) -> Option<Arc<HelpEntry>> {
+        self.entries
+            .lock()
+            .await
+            .values()
+            .find(|e| {
+                e.request_id == request_id
+                    && !e.resolved.load(Ordering::Acquire)
+                    && e.created.elapsed() < self.max_wait
+            })
+            .cloned()
+    }
+
     /// Build the cockpit wire view for a session, or None when there is nothing to show. A pure
     /// read: a resolved or expired entry is hidden but left in place for the agent's own wait call
     /// to consume, so a poll between wait calls cannot drop a hand-back note or mask a timeout.
