@@ -477,25 +477,34 @@ async fn ensure_captured_tab_group(
             )
             .await;
         }
-        if let Err(error) = dispatch_tab_groups(
+        let Err(error) = dispatch_tab_groups_retrying(
             tab_groups,
             browser,
-            cancel.child_token(),
-            call.output_files.clone(),
+            cancel,
+            &call.output_files,
             json!({"action":"create", "groupId":group_id, "pages":[created.page_id]}),
         )
         .await
+        else {
+            return;
+        };
+        if group_exists_unlocked(browser, &group_id, call.output_files.clone()).await
+            == Some(false)
         {
-            if group_exists_unlocked(browser, &group_id, call.output_files.clone()).await
-                == Some(false)
-            {
-                ownership
-                    .detach_captured_group(&identity.ownership_key, &key, &group_id)
-                    .await;
-            }
-            warn!(%error, "captured tab group add failed");
+            ownership
+                .detach_captured_group(&identity.ownership_key, &key, &group_id)
+                .await;
         }
-        return;
+        warn!(%error, "captured tab group add failed; opening a new group for the page");
+        // neo-local: a page the session group would not take used to stay ungrouped for
+        // good. Give it a group of its own with the task title instead, unless it closed,
+        // moved window, or someone grouped it meanwhile.
+        match browser.page(PageId(created.page_id)).await {
+            Ok(current) if current.window_id == Some(window_id) && current.group_id.is_none() => {
+                page = current;
+            }
+            _ => return,
+        }
     }
     // A page may already be in an explicitly requested group. Reuse its actual
     // destination without claiming other tabs or granting lifecycle ownership.
@@ -509,11 +518,11 @@ async fn ensure_captured_tab_group(
             .await;
         (group_id, borrowed)
     } else {
-        let result = dispatch_tab_groups(
+        let result = dispatch_tab_groups_retrying(
             tab_groups,
             browser,
-            cancel.child_token(),
-            call.output_files.clone(),
+            cancel,
+            &call.output_files,
             json!({"action":"create", "pages":[created.page_id], "title":title}),
         )
         .await;
@@ -1023,6 +1032,41 @@ async fn dispatch_tab_groups(
         Ok(result) if !result.is_error => Ok(result),
         Ok(result) => Err(first_text(&result)),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// neo-local: [`dispatch_tab_groups`] with a few retries, for placing a page an agent just
+/// opened. A busy browser times these out and parallel opens race the group admission check;
+/// either used to leave the page outside every group. A page that is gone stops the retries.
+async fn dispatch_tab_groups_retrying(
+    tab_groups: &ToolDef,
+    browser: &BrowserView,
+    cancel: &CancellationToken,
+    output_files: &OutputFileAccess,
+    args: Value,
+) -> Result<ToolResult, String> {
+    const ATTEMPTS: u64 = 3;
+    let mut attempt = 1;
+    loop {
+        let result = dispatch_tab_groups(
+            tab_groups,
+            browser,
+            cancel.child_token(),
+            output_files.clone(),
+            args.clone(),
+        )
+        .await;
+        match result {
+            Err(error)
+                if attempt < ATTEMPTS
+                    && !cancel.is_cancelled()
+                    && !error.contains("Unknown page") =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(300 * attempt)).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
     }
 }
 
