@@ -372,6 +372,28 @@ impl AgentSet {
     }
 }
 
+/// Drops saved agent windows of a profile that is not a current directory: older versions saved
+/// them under `browserProfileId`, which changes on every browser start. A window with no profile
+/// yet is kept. The entries are only hints for recognizing a restored window, so they are dropped
+/// rather than rekeyed.
+pub(super) async fn drop_agent_windows_outside(store: &SnapshotStore, dirs: &BTreeSet<String>) {
+    let Ok(Some(saved)) = store.meta(AGENT_IDS_KEY).await else {
+        return;
+    };
+    let Ok(mut saved) = serde_json::from_str::<Saved>(&saved) else {
+        return;
+    };
+    let before = saved.windows.len();
+    saved
+        .windows
+        .retain(|_, w| w.profile.is_empty() || dirs.contains(&w.profile));
+    if saved.windows.len() != before
+        && let Ok(payload) = serde_json::to_string(&saved)
+    {
+        let _ = store.set_meta(AGENT_IDS_KEY, &payload).await;
+    }
+}
+
 /// Whether two URL lists are the same window: each covers at least 80% of the other.
 #[must_use]
 fn same_window(live: &BTreeSet<String>, saved: &BTreeSet<String>) -> bool {
@@ -1025,7 +1047,7 @@ mod tests {
         cdp.set_reply(
             "Browser.getProfiles",
             json!({"profiles":[
-            {"browserProfileId":"Default","name":"Work","browserContextId":"ctx"}]}),
+            {"browserProfileId":"667376500F94C1A2B3D4E5F600112233","directory":"Default","name":"Work","browserContextId":"ctx"}]}),
         );
     }
 
@@ -1041,7 +1063,7 @@ mod tests {
                 urls.iter().enumerate().map(move |(i, u)| {
                     json!({"tabId": window_id * 1000 + i as i64, "url": u, "windowId": window_id,
                     "index": i, "isActive": i == 0, "browserContextId": "ctx",
-                    "browserProfileId": "Default"})
+                    "browserProfileId": "667376500F94C1A2B3D4E5F600112233"})
                 })
             })
             .collect();
@@ -1054,7 +1076,7 @@ mod tests {
         cdp.set_reply(
             "Browser.getProfiles",
             json!({"profiles":[
-            {"browserProfileId":"Default","name":"Work","browserContextId":"ctx"}]}),
+            {"browserProfileId":"667376500F94C1A2B3D4E5F600112233","directory":"Default","name":"Work","browserContextId":"ctx"}]}),
         );
     }
 
@@ -1459,7 +1481,7 @@ mod tests {
         let session = cdp.session();
         let tab = |id: i64, url: &str, group: Option<&str>| {
             let mut t = json!({"tabId":id,"url":url,"windowId":4,"index":id - 40,"isActive":id == 40,
-                "browserContextId":"ctx","browserProfileId":"Default"});
+                "browserContextId":"ctx","browserProfileId":"667376500F94C1A2B3D4E5F600112233"});
             if let Some(group) = group {
                 t["groupId"] = json!(group);
             }
@@ -1619,7 +1641,7 @@ mod tests {
             for (i, (url, group)) in entries.iter().enumerate() {
                 next += 1;
                 let mut t = json!({"tabId": next, "url": url, "windowId": window_id, "index": i,
-                    "isActive": i == 0, "browserContextId":"ctx", "browserProfileId":"Default"});
+                    "isActive": i == 0, "browserContextId":"ctx", "browserProfileId":"667376500F94C1A2B3D4E5F600112233"});
                 if let Some(g) = group {
                     t["groupId"] = json!(g);
                     group_tabs.push(next);
@@ -2117,6 +2139,31 @@ mod tests {
         // The only other window holds nothing: the profile has no window of the person's.
         assert_eq!(keeper.agent.origin(90), Some(Origin::Provider));
         assert!(cdp.calls_of(&["Browser.closeWindow"]).is_empty());
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn saved_agent_windows_of_a_profile_that_is_not_a_directory_are_dropped()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::On).await?;
+        keeper.note_browser_start(Some(1_700_000_000_000));
+        keeper
+            .agent
+            .insert(1, Origin::CoreExplicit, Some("Default"));
+        keeper.agent.insert(
+            2,
+            Origin::CoreExplicit,
+            Some("DB39F88B0A1B2C3D4E5F607182930A1B"),
+        );
+        keeper.agent.insert(3, Origin::CoreExplicit, None);
+        keeper.agent.save().await;
+        let dirs = BTreeSet::from(["Default".to_string(), "Profile 1".to_string()]);
+        drop_agent_windows_outside(keeper.store(), &dirs).await;
+        let saved = keeper.store().meta(AGENT_IDS_KEY).await?.expect("saved");
+        let saved: Saved = serde_json::from_str(&saved)?;
+        assert_eq!(saved.windows.keys().copied().collect::<Vec<_>>(), [1, 3]);
         Ok(())
     }
 }

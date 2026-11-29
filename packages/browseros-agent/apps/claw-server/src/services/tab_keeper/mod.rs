@@ -317,6 +317,7 @@ impl TabKeeper {
         } else {
             None
         };
+        self.rekey_stored_profiles(session).await;
         self.import_from_extension(session).await;
         if browser_start {
             tracing::info!(
@@ -336,6 +337,28 @@ impl TabKeeper {
                 ));
             }
         }
+    }
+
+    /// neo-local: moves data stored under `browserProfileId` (random, new on every browser start)
+    /// to the profile's directory, once. Needs the browser's profile list.
+    pub(super) async fn rekey_stored_profiles(&self, session: &Arc<BrowserSession>) {
+        let Ok(profiles) = session.cdp("Browser.getProfiles", json!({}), None).await else {
+            return;
+        };
+        let infos = snapshot::profile_infos(&profiles);
+        if infos.is_empty() {
+            return;
+        }
+        let current: Vec<(String, String)> = infos
+            .iter()
+            .map(|i| (i.dir.clone(), i.name.clone()))
+            .collect();
+        if let Err(error) = self.store.rekey_to_directories(&current).await {
+            tracing::warn!(%error, "tab keeper: could not move snapshots to profile directories");
+            return;
+        }
+        let dirs: BTreeSet<String> = infos.into_iter().map(|i| i.dir).collect();
+        agent::drop_agent_windows_outside(&self.store, &dirs).await;
     }
 
     /// Names the browser run by its parent's start time, rounded to 10 s.
@@ -628,17 +651,12 @@ fn is_tab_event(method: &str, params: &Value) -> bool {
     }
 }
 
-/// The profile whose `Browser.getProfiles` entry has this browser context.
+/// The profile (directory and name) whose `Browser.getProfiles` entry has this browser context.
 fn profile_of_context(profiles: &Value, context: &str) -> Option<(String, String)> {
-    profiles["profiles"]
-        .as_array()?
-        .iter()
-        .find(|p| p["browserContextId"] == context)
-        .and_then(|p| {
-            let key = p["browserProfileId"].as_str()?.to_string();
-            let name = p["name"].as_str().unwrap_or(&key).to_string();
-            Some((key, name))
-        })
+    snapshot::profile_infos(profiles)
+        .into_iter()
+        .find(|p| p.context.as_deref() == Some(context))
+        .map(|p| (p.dir, p.name))
 }
 
 /// Reads `{current, history}` from the extension's `chrome.storage.local`, unwrapping parked pages.
@@ -717,8 +735,8 @@ mod tests {
     #[test]
     fn profile_is_found_by_browser_context() {
         let profiles = json!({"profiles":[
-            {"browserProfileId":"Default","name":"Work","browserContextId":"c1"},
-            {"browserProfileId":"Profile 1","name":"Personal","browserContextId":"c2"}]});
+            {"browserProfileId":"667376500F94C1A2B3D4E5F600112233","name":"Work","directory":"Default","browserContextId":"c1"},
+            {"browserProfileId":"4B5370980A1B2C3D4E5F607182930A1B","name":"Personal","directory":"Profile 1","browserContextId":"c2"}]});
         assert_eq!(
             profile_of_context(&profiles, "c2"),
             Some(("Profile 1".to_string(), "Personal".to_string()))
@@ -761,7 +779,7 @@ mod tests {
         // the import needs it, so extend the mock reply for this call.
         cdp.set_reply(
             "Browser.getProfiles",
-            json!({"profiles":[{"browserProfileId":"Default","name":"Work","browserContextId":"c1"}]}),
+            json!({"profiles":[{"browserProfileId":"667376500F94C1A2B3D4E5F600112233","directory":"Default","name":"Work","browserContextId":"c1"}]}),
         );
         let session = cdp.session();
         keeper.import_from_extension(&session).await;
@@ -794,7 +812,7 @@ mod tests {
         );
         cdp.set_reply(
             "Browser.getProfiles",
-            json!({"profiles":[{"browserProfileId":"Default","name":"Work","browserContextId":"c1"}]}),
+            json!({"profiles":[{"browserProfileId":"667376500F94C1A2B3D4E5F600112233","directory":"Default","name":"Work","browserContextId":"c1"}]}),
         );
         cdp
     }
@@ -961,7 +979,7 @@ mod tests {
             cdp.set_reply(
                 "Browser.getTabs",
                 json!({"tabs":[{"tabId":70,"url":"chrome://newtab/","windowId":7,"index":0,
-                    "isActive":true,"browserContextId":"ctx","browserProfileId":"Default"}]}),
+                    "isActive":true,"browserContextId":"ctx","browserProfileId":"667376500F94C1A2B3D4E5F600112233"}]}),
             );
             cdp.set_reply(
                 "Browser.getWindows",
@@ -977,7 +995,7 @@ mod tests {
         }
         cdp.set_reply(
             "Browser.getProfiles",
-            json!({"profiles":[{"browserProfileId":"Default","name":"Default","browserContextId":"ctx"}]}),
+            json!({"profiles":[{"browserProfileId":"667376500F94C1A2B3D4E5F600112233","directory":"Default","name":"Default","browserContextId":"ctx"}]}),
         );
         Ok((keeper, cdp))
     }
@@ -1150,7 +1168,7 @@ mod tests {
         let cdp = MockCdp::new(vec![claw_worker()], json!(true));
         let tab = |id: i64, window: i64, url: &str| {
             json!({"tabId":id,"url":url,"windowId":window,"index":0,"isActive":true,
-                "browserContextId":"ctx","browserProfileId":"Default"})
+                "browserContextId":"ctx","browserProfileId":"667376500F94C1A2B3D4E5F600112233"})
         };
         cdp.set_reply(
             "Browser.getTabs",
@@ -1214,7 +1232,7 @@ mod tests {
         cdp.set_reply(
             "Browser.getTabs",
             json!({"tabs":[{"tabId":80,"url":"chrome://newtab/","windowId":agent,"index":0,
-                "isActive":true,"browserContextId":"ctx","browserProfileId":"Default"}]}),
+                "isActive":true,"browserContextId":"ctx","browserProfileId":"667376500F94C1A2B3D4E5F600112233"}]}),
         );
         cdp.set_reply(
             "Browser.getWindows",
@@ -1238,6 +1256,44 @@ mod tests {
             let _guard = Unfreeze(&keeper.frozen);
         }
         assert!(!keeper.writes_frozen());
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn snapshots_stored_under_last_runs_profile_id_are_found_after_a_restart()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let keeper = keeper(dir.path(), TabKeeperMode::On).await?;
+        let old = ProfileSnapshot {
+            profile_key: "DB39F88B0A1B2C3D4E5F607182930A1B".into(),
+            profile_name: "Work".into(),
+            taken_at_ms: 5,
+            windows: vec![snapshot::WinSnap {
+                tabs: vec![snapshot::TabSnap {
+                    url: "https://a.com/".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        keeper
+            .store()
+            .write_current("DB39F88B0A1B2C3D4E5F607182930A1B", &old)
+            .await?;
+        // This browser run: Work has a new random id, the same directory.
+        let cdp = MockCdp::new(Vec::new(), json!(null));
+        cdp.set_reply(
+            "Browser.getProfiles",
+            json!({"profiles":[{"browserProfileId":"667376500F94C1A2B3D4E5F600112233",
+                "name":"Work","directory":"Default","browserContextId":"6205CE00"}]}),
+        );
+        keeper.rekey_stored_profiles(&cdp.session()).await;
+        assert_eq!(keeper.store().profiles().await?, ["Default"]);
+        let stored = keeper.store().current("Default").await?.expect("found");
+        assert_eq!(stored.snap.profile_key, "Default");
+        assert_eq!(stored.snap.windows[0].tabs[0].url, "https://a.com/");
         Ok(())
     }
 }

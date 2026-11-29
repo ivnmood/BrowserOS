@@ -215,6 +215,74 @@ impl TabSnapshotsRepository {
         Ok(())
     }
 
+    /// Every saved row, oldest first.
+    pub async fn all_rows(&self) -> AppResult<Vec<SnapshotRow>> {
+        let rows = self
+            .db
+            .connection()
+            .query_all(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                format!("SELECT {COLUMNS} FROM tab_snapshots ORDER BY taken_at_ms, id"),
+            ))
+            .await?;
+        rows.iter().map(SnapshotRow::from_row).collect()
+    }
+
+    /// Replaces every row of `sources` (and of `target`) with `rows`, all under `target`: `(kind,
+    /// taken_at_ms, json)`. The `last_push_ms:<source>` entries go, and `last_push_ms:<target>`
+    /// becomes `last_push_ms`. One transaction.
+    pub async fn merge_profiles(
+        &self,
+        sources: &[String],
+        target: &str,
+        rows: &[(String, i64, String)],
+        last_push_ms: Option<i64>,
+    ) -> AppResult<()> {
+        let txn = self.db.connection().begin().await?;
+        let sql = |sql: &str, values: Vec<Value>| {
+            Statement::from_sql_and_values(DatabaseBackend::Sqlite, sql, values)
+        };
+        for key in sources.iter().map(String::as_str).chain([target]) {
+            txn.execute(sql(
+                "DELETE FROM tab_snapshots WHERE profile_key = ?",
+                vec![Value::from(key.to_string())],
+            ))
+            .await?;
+        }
+        for (kind, taken_at_ms, json) in rows {
+            txn.execute(sql(
+                "INSERT INTO tab_snapshots (profile_key, kind, taken_at_ms, json) VALUES (?, ?, ?, ?)",
+                vec![
+                    Value::from(target.to_string()),
+                    Value::from(kind.clone()),
+                    Value::from(*taken_at_ms),
+                    Value::from(json.clone()),
+                ],
+            ))
+            .await?;
+        }
+        for key in sources {
+            txn.execute(sql(
+                "DELETE FROM tab_keeper_meta WHERE key = ?",
+                vec![Value::from(format!("last_push_ms:{key}"))],
+            ))
+            .await?;
+        }
+        if let Some(at) = last_push_ms {
+            txn.execute(sql(
+                "INSERT INTO tab_keeper_meta (key, value) VALUES (?, ?) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                vec![
+                    Value::from(format!("last_push_ms:{target}")),
+                    Value::from(at.to_string()),
+                ],
+            ))
+            .await?;
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
     /// Adds a history row as is. Used by the one-time import.
     pub async fn insert_history(
         &self,

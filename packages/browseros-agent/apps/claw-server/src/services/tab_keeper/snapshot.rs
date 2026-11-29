@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 /// aliases let its data load unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ProfileSnapshot {
-    /// The stable `browserProfileId` (the directory, for example `Default`), never the browser
-    /// context id, which changes on every browser start.
+    /// The profile's directory (for example `Default` or `Profile 1`), the one key that stays the
+    /// same across browser starts. Never `browserProfileId` or the browser context id: both are
+    /// random and change on every browser start.
     #[serde(default)]
     pub profile_key: String,
     #[serde(default)]
@@ -87,6 +88,70 @@ fn text(value: &Value) -> Option<String> {
     value.as_str().filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+/// One entry of `Browser.getProfiles`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileInfo {
+    /// `browserProfileId`: random, new on every browser start.
+    pub id: String,
+    /// The profile's directory: the stable key.
+    pub dir: String,
+    pub name: String,
+    pub context: Option<String>,
+}
+
+/// The profiles `Browser.getProfiles` lists. An entry with no `directory` (an older browser)
+/// is keyed by its `browserProfileId`.
+#[must_use]
+pub fn profile_infos(profiles: &Value) -> Vec<ProfileInfo> {
+    profiles["profiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let id = text(&p["browserProfileId"])?;
+            let dir = text(&p["directory"]).unwrap_or_else(|| id.clone());
+            let name = text(&p["name"]).unwrap_or_else(|| dir.clone());
+            Some(ProfileInfo {
+                id,
+                dir,
+                name,
+                context: text(&p["browserContextId"]),
+            })
+        })
+        .collect()
+}
+
+/// A random browser id: 32 hex digits. A directory name never looks like this.
+fn is_random_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The profile key (directory) of a tab or window, from its `browserProfileId` and its
+/// `browserContextId`. The profile list resolves the id; when it cannot, the context id is the
+/// directory unless it is a random id. The id itself is the last resort.
+#[must_use]
+pub fn directory_of(
+    infos: &[ProfileInfo],
+    profile_id: Option<String>,
+    context_id: Option<String>,
+) -> Option<String> {
+    if let Some(id) = &profile_id
+        && let Some(info) = infos.iter().find(|i| &i.id == id)
+    {
+        return Some(info.dir.clone());
+    }
+    context_id.filter(|c| !is_random_id(c)).or(profile_id)
+}
+
+/// `directory_of` for a tab, falling back to the window it is in.
+fn directory_of_tab(infos: &[ProfileInfo], tab: &Value, window: &Value) -> Option<String> {
+    directory_of(
+        infos,
+        text(&tab["browserProfileId"]).or_else(|| text(&window["browserProfileId"])),
+        text(&tab["browserContextId"]).or_else(|| text(&window["browserContextId"])),
+    )
+}
+
 /// Builds the per-profile snapshots from the raw replies of `Browser.getTabs`,
 /// `Browser.getWindows`, `Browser.getTabGroups` and `Browser.getProfiles`.
 #[must_use]
@@ -101,11 +166,11 @@ pub fn build(
     let tab_list = tabs["tabs"].as_array().unwrap_or(&empty);
     let window_list = windows["windows"].as_array().unwrap_or(&empty);
     let group_list = groups["groups"].as_array().unwrap_or(&empty);
-    let profile_list = profiles["profiles"].as_array().unwrap_or(&empty);
 
-    let names: BTreeMap<String, String> = profile_list
+    let infos = profile_infos(profiles);
+    let names: BTreeMap<String, String> = infos
         .iter()
-        .filter_map(|p| Some((text(&p["browserProfileId"])?, text(&p["name"])?)))
+        .map(|i| (i.dir.clone(), i.name.clone()))
         .collect();
 
     // Normal windows only, by window id.
@@ -125,9 +190,7 @@ pub fn build(
         let Some(window) = normal.get(&window_id) else {
             continue;
         };
-        let Some(profile) =
-            text(&tab["browserProfileId"]).or_else(|| text(&window["browserProfileId"]))
-        else {
+        let Some(profile) = directory_of_tab(&infos, tab, window) else {
             continue;
         };
         if let Some(context) = text(&tab["liveBrowserContextId"])
@@ -226,11 +289,9 @@ pub async fn live_windows(session: &BrowserSession) -> Result<Vec<LiveWindow>, C
 #[must_use]
 pub fn profile_contexts(live: &[LiveWindow], profiles: &Value) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for p in profiles["profiles"].as_array().into_iter().flatten() {
-        if let (Some(key), Some(context)) =
-            (text(&p["browserProfileId"]), text(&p["browserContextId"]))
-        {
-            out.insert(key, context);
+    for info in profile_infos(profiles) {
+        if let Some(context) = info.context {
+            out.insert(info.dir, context);
         }
     }
     for window in live {
@@ -258,11 +319,10 @@ pub fn build_live(tabs: &Value, windows: &Value, profiles: &Value) -> Vec<LiveWi
     let empty = Vec::new();
     let tab_list = tabs["tabs"].as_array().unwrap_or(&empty);
     let window_list = windows["windows"].as_array().unwrap_or(&empty);
-    let names: BTreeMap<String, String> = profiles["profiles"]
-        .as_array()
-        .unwrap_or(&empty)
+    let infos = profile_infos(profiles);
+    let names: BTreeMap<String, String> = infos
         .iter()
-        .filter_map(|p| Some((text(&p["browserProfileId"])?, text(&p["name"])?)))
+        .map(|i| (i.dir.clone(), i.name.clone()))
         .collect();
     let mut out: Vec<LiveWindow> = Vec::new();
     for window in window_list {
@@ -280,9 +340,7 @@ pub fn build_live(tabs: &Value, windows: &Value, profiles: &Value) -> Vec<LiveWi
             continue;
         }
         window_tabs.sort_by_key(|t| t["index"].as_i64().unwrap_or(i64::MAX));
-        let Some(profile) =
-            text(&window_tabs[0]["browserProfileId"]).or_else(|| text(&window["browserProfileId"]))
-        else {
+        let Some(profile) = directory_of_tab(&infos, window_tabs[0], window) else {
             continue;
         };
         let context_id = text(&window_tabs[0]["liveBrowserContextId"])
@@ -325,14 +383,14 @@ mod tests {
     fn builds_one_snapshot_per_profile_from_the_raw_replies() {
         let tabs = json!({"tabs":[
             {"tabId":1,"url":"https://b.com/","title":"B","isActive":false,"isPinned":false,
-             "windowId":10,"index":1,"browserContextId":"c1","browserProfileId":"Default","groupId":"251EA38E3DADA90817518181D96716BE"},
+             "windowId":10,"index":1,"browserContextId":"c1","browserProfileId":"667376500F94C1A2B3D4E5F600112233","groupId":"251EA38E3DADA90817518181D96716BE"},
             {"tabId":2,"url":"https://a.com/","title":"A","isActive":true,"isPinned":true,
              "windowId":10,"index":0,"browserContextId":"c1","liveBrowserContextId":"live1",
-             "browserProfileId":"Default"},
+             "browserProfileId":"667376500F94C1A2B3D4E5F600112233"},
             {"tabId":3,"url":"chrome://newtab/","title":"","isActive":true,"isPinned":false,
-             "windowId":20,"index":0,"browserContextId":"c2","browserProfileId":"Profile 1"},
+             "windowId":20,"index":0,"browserContextId":"c2","browserProfileId":"4B5370980A1B2C3D4E5F607182930A1B"},
             {"tabId":4,"url":"https://popup.com/","isActive":true,"isPinned":false,
-             "windowId":30,"index":0,"browserContextId":"c1","browserProfileId":"Default"}
+             "windowId":30,"index":0,"browserContextId":"c1","browserProfileId":"667376500F94C1A2B3D4E5F600112233"}
         ]});
         let windows = json!({"windows":[
             {"windowId":10,"windowType":"normal","isActive":true},
@@ -344,8 +402,8 @@ mod tests {
             {"groupId":"B6C0FFEE00000000000000000000AAAA","windowId":20,"title":"other","color":"red","collapsed":false,"tabIds":[]}
         ]});
         let profiles = json!({"profiles":[
-            {"browserProfileId":"Default","name":"Work","directory":"Default"},
-            {"browserProfileId":"Profile 1","name":"Personal","directory":"Profile 1"}
+            {"browserProfileId":"667376500F94C1A2B3D4E5F600112233","name":"Work","directory":"Default"},
+            {"browserProfileId":"4B5370980A1B2C3D4E5F607182930A1B","name":"Personal","directory":"Profile 1"}
         ]});
         let snaps = build(&tabs, &windows, &groups, &profiles, 99);
         assert_eq!(snaps.len(), 2);
@@ -426,9 +484,9 @@ mod tests {
     fn live_windows_keep_ids_context_and_tab_order() {
         let tabs = json!({"tabs":[
             {"tabId":2,"url":"https://b.com/","isActive":false,"isPinned":false,"windowId":10,"index":1,
-             "browserContextId":"c1","browserProfileId":"Default"},
+             "browserContextId":"Default","browserProfileId":"Default"},
             {"tabId":1,"url":"https://a.com/","isActive":true,"isPinned":true,"windowId":10,"index":0,
-             "browserContextId":"c1","liveBrowserContextId":"live1","browserProfileId":"Default","groupId":"251EA38E3DADA90817518181D96716BE"}]});
+             "browserContextId":"Default","liveBrowserContextId":"live1","browserProfileId":"Default","groupId":"251EA38E3DADA90817518181D96716BE"}]});
         let windows = json!({"windows":[{"windowId":10,"windowType":"normal","isActive":true},
             {"windowId":11,"windowType":"popup"}]});
         let live = build_live(&tabs, &windows, &Value::Null);
@@ -456,5 +514,66 @@ mod tests {
         assert_eq!(snap.taken_at_ms, 5);
         assert_eq!(snap.windows[0].tabs[0].group_key.as_deref(), Some("3"));
         Ok(())
+    }
+
+    // neo-local
+    const WORK_NOW: &str = "667376500F94C1A2B3D4E5F600112233";
+    const WORK_BEFORE: &str = "DB39F88B0A1B2C3D4E5F607182930A1B";
+
+    fn work_tabs(profile_id: &str) -> (Value, Value, Value) {
+        // The real shape: a random profile id, and the directory as the tab's context.
+        (
+            json!({"tabs":[{"tabId":1,"url":"https://a.com/","title":"A","isActive":true,
+                "isPinned":false,"windowId":10,"index":0,"browserContextId":"Default",
+                "liveBrowserContextId":"6205CE00000000000000000000000001",
+                "browserProfileId":profile_id}]}),
+            json!({"windows":[{"windowId":10,"windowType":"normal","isActive":true}]}),
+            json!({"profiles":[{"browserProfileId":profile_id,"name":"Work","directory":"Default",
+                "browserContextId":"6205CE00000000000000000000000001"}]}),
+        )
+    }
+
+    #[test]
+    fn the_profile_key_is_the_directory_whatever_the_random_id_is() {
+        for id in [WORK_NOW, WORK_BEFORE] {
+            let (tabs, windows, profiles) = work_tabs(id);
+            let snaps = build(&tabs, &windows, &json!({}), &profiles, 1);
+            assert_eq!(snaps[0].profile_key, "Default");
+            assert_eq!(snaps[0].profile_name, "Work");
+            assert_eq!(
+                snaps[0].live_context_id.as_deref(),
+                Some("6205CE00000000000000000000000001")
+            );
+            let live = build_live(&tabs, &windows, &profiles);
+            assert_eq!(live[0].profile_key, "Default");
+            assert_eq!(live[0].profile_name, "Work");
+            assert_eq!(
+                profile_contexts(&live, &profiles)
+                    .get("Default")
+                    .map(String::as_str),
+                Some("6205CE00000000000000000000000001")
+            );
+        }
+    }
+
+    #[test]
+    fn a_tab_whose_profile_id_is_unlisted_falls_back_to_its_context_directory() {
+        let infos = profile_infos(&json!({"profiles":[]}));
+        // The context is a directory: it names the profile.
+        assert_eq!(
+            directory_of(&infos, Some(WORK_NOW.into()), Some("Profile 1".into())).as_deref(),
+            Some("Profile 1")
+        );
+        // The context is a random id too: the profile id is all there is.
+        assert_eq!(
+            directory_of(
+                &infos,
+                Some(WORK_NOW.into()),
+                Some("6205CE00000000000000000000000001".into())
+            )
+            .as_deref(),
+            Some(WORK_NOW)
+        );
+        assert_eq!(directory_of(&infos, None, None), None);
     }
 }
