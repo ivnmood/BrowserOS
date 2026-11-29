@@ -3,9 +3,11 @@ pub mod dispatch;
 pub mod distill;
 pub mod effects;
 pub mod guards;
+mod help_focus; // neo-local
 pub mod helper_runtime;
 pub mod hosted;
 pub mod naming;
+mod neo_local_guards; // neo-local
 pub mod observers;
 mod page_naming;
 mod prompt;

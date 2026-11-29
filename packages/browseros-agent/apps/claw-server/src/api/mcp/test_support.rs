@@ -154,6 +154,12 @@ pub(crate) struct ProfileConnection {
     pub pause_response_evaluation: std::sync::atomic::AtomicBool,
     pub response_evaluation_entered: tokio::sync::Notify,
     pub response_evaluation_release: tokio::sync::Notify,
+    /// neo-local: make the help-focus CDP calls (emulation, activate, window) fail.
+    pub fail_help_focus: std::sync::atomic::AtomicBool,
+    /// neo-local: the geometry `Runtime.evaluate` never answers, as on a page showing a JS dialog.
+    pub hang_help_evaluate: std::sync::atomic::AtomicBool,
+    /// neo-local: milliseconds the geometry `Runtime.evaluate` takes to answer.
+    pub help_evaluate_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl ProfileConnection {
@@ -191,6 +197,9 @@ impl ProfileConnection {
             pause_response_evaluation: std::sync::atomic::AtomicBool::new(false),
             response_evaluation_entered: tokio::sync::Notify::new(),
             response_evaluation_release: tokio::sync::Notify::new(),
+            fail_help_focus: std::sync::atomic::AtomicBool::new(false),
+            hang_help_evaluate: std::sync::atomic::AtomicBool::new(false),
+            help_evaluate_delay_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -258,6 +267,16 @@ impl ProfileConnection {
                 "Browser.getProfiles" => Ok(
                     json!({"profiles":self.profiles.lock().unwrap_or_else(|p| p.into_inner()).clone()}),
                 ),
+                // neo-local: loading a fixture profile returns it, already loaded.
+                "Browser.loadProfile" => {
+                    let profiles = self.profiles.lock().unwrap_or_else(|p| p.into_inner());
+                    let profile = profiles
+                        .iter()
+                        .find(|profile| profile["browserProfileId"] == params["browserProfileId"])
+                        .cloned()
+                        .ok_or_else(|| error("profile missing"))?;
+                    Ok(json!({"profile":profile, "loaded":false}))
+                }
                 "Browser.getWindows" => Ok(
                     json!({"windows":self.windows.lock().unwrap_or_else(|p| p.into_inner()).clone()}),
                 ),
@@ -419,6 +438,42 @@ impl ProfileConnection {
                 | "Accessibility.enable"
                 | "Runtime.runIfWaitingForDebugger"
                 | "Target.setAutoAttach" => Ok(json!({})),
+                // neo-local: help-focus calls.
+                "Runtime.evaluate"
+                    if params["expression"]
+                        .as_str()
+                        .is_some_and(|expression| expression.contains("innerWidth")) =>
+                {
+                    if self.hang_help_evaluate.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    let delay = self.help_evaluate_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    }
+                    if self.fail_help_focus.load(Ordering::SeqCst) {
+                        return Err(error("synthetic help focus failure"));
+                    }
+                    Ok(json!({"result":{"type":"object","value":{"w":1200,"h":800,"dpr":2}}}))
+                }
+                "Page.getLayoutMetrics" if self.fail_help_focus.load(Ordering::SeqCst) => {
+                    Err(error("synthetic help focus failure"))
+                }
+                "Emulation.setDeviceMetricsOverride"
+                | "Emulation.clearDeviceMetricsOverride"
+                | "Target.activateTarget"
+                | "Browser.setWindowBounds" => {
+                    if self.fail_help_focus.load(Ordering::SeqCst) {
+                        return Err(error("synthetic help focus failure"));
+                    }
+                    Ok(json!({}))
+                }
+                "Browser.getWindowForTarget" => {
+                    if self.fail_help_focus.load(Ordering::SeqCst) {
+                        return Err(error("synthetic help focus failure"));
+                    }
+                    Ok(json!({"windowId":1, "bounds":{"windowState":"normal"}}))
+                }
                 // A snapshot failure is advisory to creation. The retained result
                 // still enters Claw effects, exercising the earlier response await.
                 "Runtime.evaluate" => Err(error("synthetic snapshot unavailable")),

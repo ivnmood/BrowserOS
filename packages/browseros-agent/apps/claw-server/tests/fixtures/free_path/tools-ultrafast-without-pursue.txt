@@ -188,8 +188,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and

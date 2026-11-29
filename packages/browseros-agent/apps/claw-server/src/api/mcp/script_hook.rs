@@ -36,6 +36,13 @@ impl ScriptInnerCallHook {
     fn identity(&self) -> Option<&ToolIdentity> {
         self.call.identity.as_ref()
     }
+
+    // neo-local: the refusal for a page created while a loaded profile is still unselected.
+    async fn neo_local_refusal_text(&self, session: &crate::services::sessions::Session) -> String {
+        let name = session.loaded_not_selected().unwrap_or_default();
+        let current = super::neo_local_guards::current_target_name(&self.call.state, session).await;
+        super::neo_local_guards::load_note(&name, &current)
+    }
 }
 
 impl InnerCallHook for ScriptInnerCallHook {
@@ -55,6 +62,14 @@ impl InnerCallHook for ScriptInnerCallHook {
         args: &'a Value,
     ) -> BoxFuture<'a, Result<Option<Box<dyn Send>>, String>> {
         Box::pin(async move {
+            // neo-local: a script's own `tabs new` or `windows create` follows the same
+            // loaded-but-unselected rule as a direct call.
+            if let Some(identity) = self.identity()
+                && identity.session.loaded_not_selected().is_some()
+                && super::neo_local_guards::is_page_creating(tool_name, args)
+            {
+                return Err(self.neo_local_refusal_text(&identity.session).await);
+            }
             // MCP retains this opaque RAII guard through handler and readback,
             // then drops it before child auditing. The mutex supplies ordering;
             // it never replaces the immutable BrowserView's deep scope guards.
@@ -117,12 +132,48 @@ impl InnerCallHook for ScriptInnerCallHook {
         })
     }
 
+    // neo-local: a desktop server never lets a script open a window or resize a page.
+    fn before_raw_cdp<'a>(&'a self, cdp_method: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if self.call.state.config.mode.is_hosted() {
+                return Ok(());
+            }
+            if cdp_method == "Browser.createWindow" {
+                return Err(CREATE_WINDOW_REFUSAL.to_string());
+            }
+            // Checked here too, not only in begin_page_work: this hook runs for every
+            // raw method, even one whose session the bridge cannot map to a page.
+            if is_device_metrics_override(&format!("cdp:{cdp_method}")) {
+                return Err(DEVICE_METRICS_REFUSAL.to_string());
+            }
+            Ok(())
+        })
+    }
+
+    // neo-local: `browser.open` and `pages.newPage` ask here right before they create a page.
+    fn before_page_create<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            match self.identity() {
+                Some(identity) if identity.session.loaded_not_selected().is_some() => {
+                    Err(self.neo_local_refusal_text(&identity.session).await)
+                }
+                _ => Ok(()),
+            }
+        })
+    }
+
     fn begin_page_work<'a>(
         &'a self,
         method: &'a str,
         page: u32,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
+            // neo-local: raw CDP must not resize the page on a computer where the user
+            // watches it. The mode lives in the server config, which core's policy table
+            // cannot see, so the refusal sits here in the host hook.
+            if is_device_metrics_override(method) && !self.call.state.config.mode.is_hosted() {
+                return Err(DEVICE_METRICS_REFUSAL.to_string());
+            }
             if !changes_page(method) {
                 return Ok(());
             }
@@ -378,6 +429,17 @@ impl InnerCallHook for ScriptInnerCallHook {
 /// Result metadata for a child primitive: the standard summary, plus a
 /// `fromHelper` marker when the primitive ran inside a hot-loaded helper, so the
 /// distiller can skip a successful reuse's replayed actions.
+// neo-local: the raw CDP method a desktop server refuses inside `run`.
+const DEVICE_METRICS_REFUSAL: &str = "Emulation.setDeviceMetricsOverride is disabled on this computer: it changes the page on the user's screen. Use screenshot size for a smaller image.";
+
+// neo-local: the raw CDP window creation a desktop server refuses inside `run`.
+const CREATE_WINDOW_REFUSAL: &str = "Browser.createWindow is refused on this computer: do not create windows. Open your page with tabs action=\"new\" (or browser.open in run); it goes to the user's window in your own tab group.";
+
+// neo-local
+fn is_device_metrics_override(method: &str) -> bool {
+    method == "cdp:Emulation.setDeviceMetricsOverride"
+}
+
 fn child_result_meta(is_error: bool, from_helper: bool, file_chooser_open: bool) -> String {
     // Carry the same safe interruption marker as a granular action. Script source, paths,
     // native input ids and arbitrary return values remain outside child presentation metadata.
@@ -743,6 +805,97 @@ mod tests {
         assert_eq!(claim.opened_target_id.as_deref(), Some("target-a"));
         assert_eq!(claim.claimed_at, 123);
         assert!(claim.released_at.is_none());
+        Ok(())
+    }
+
+    // neo-local: a script's page creation follows the loaded-but-unselected rule.
+    #[tokio::test]
+    async fn before_page_create_refuses_while_a_loaded_profile_is_unselected() -> anyhow::Result<()>
+    {
+        let call = tool_call("run", json!({"code": "return 1"})).await?;
+        let hook = hook_for(&call);
+        assert!(hook.before_page_create().await.is_ok());
+        let identity = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?;
+        identity
+            .session
+            .set_loaded_not_selected("Personal".to_string());
+        let refused = hook.before_page_create().await;
+        assert!(
+            refused
+                .as_ref()
+                .err()
+                .is_some_and(|text| text.starts_with("Loaded Personal. It is not selected")),
+            "{refused:?}"
+        );
+        identity.session.clear_loaded_not_selected();
+        assert!(hook.before_page_create().await.is_ok());
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn raw_create_window_is_refused_on_desktop_and_allowed_when_hosted() -> anyhow::Result<()>
+    {
+        use crate::api::mcp::test_support::tool_call_in_mode;
+        use crate::config::ServerMode;
+        let desktop =
+            tool_call_in_mode("run", json!({"code": "return 1"}), ServerMode::Desktop).await?;
+        assert_eq!(
+            hook_for(&desktop)
+                .before_raw_cdp("Browser.createWindow")
+                .await,
+            Err(CREATE_WINDOW_REFUSAL.to_string())
+        );
+        assert!(
+            hook_for(&desktop)
+                .before_raw_cdp("Browser.createTab")
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            hook_for(&desktop)
+                .before_raw_cdp("Emulation.setDeviceMetricsOverride")
+                .await,
+            Err(DEVICE_METRICS_REFUSAL.to_string())
+        );
+        let hosted =
+            tool_call_in_mode("run", json!({"code": "return 1"}), ServerMode::Hosted).await?;
+        assert!(
+            hook_for(&hosted)
+                .before_raw_cdp("Browser.createWindow")
+                .await
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn device_metrics_override_is_refused_on_desktop_and_allowed_when_hosted()
+    -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::tool_call_in_mode;
+        use crate::config::ServerMode;
+        let method = "cdp:Emulation.setDeviceMetricsOverride";
+        let desktop =
+            tool_call_in_mode("run", json!({"code": "return 1"}), ServerMode::Desktop).await?;
+        let refused = hook_for(&desktop).begin_page_work(method, 1).await;
+        assert_eq!(
+            refused,
+            Err("Emulation.setDeviceMetricsOverride is disabled on this computer: it changes the page on the user's screen. Use screenshot size for a smaller image.".to_string())
+        );
+        // Other raw CDP methods are not affected.
+        assert!(
+            hook_for(&desktop)
+                .begin_page_work("cdp:Emulation.setUserAgentOverride", 1)
+                .await
+                .is_ok()
+        );
+        let hosted =
+            tool_call_in_mode("run", json!({"code": "return 1"}), ServerMode::Hosted).await?;
+        assert!(hook_for(&hosted).begin_page_work(method, 1).await.is_ok());
         Ok(())
     }
 

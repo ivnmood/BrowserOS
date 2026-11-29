@@ -469,8 +469,19 @@ async fn browser_profiles_http_roundtrip_preserves_descriptors_and_load_outcome(
                 Some(handle),
             )
             .await?;
+        // neo-local: loading a profile the task did not select adds a note on how to select it.
+        let mut loaded_data = structured(&loaded)?;
+        let note = loaded_data
+            .as_object_mut()
+            .and_then(|data| data.remove("note"))
+            .and_then(|note| note.as_str().map(str::to_string))
+            .unwrap_or_default();
+        assert!(
+            note.starts_with("Loaded Operations. It is not selected: run browser_target"),
+            "{note}"
+        );
         assert_eq!(
-            structured(&loaded)?,
+            loaded_data,
             json!({"action":"load", "loaded":initiated,
             "profile":{"browserProfileId":"native-ops", "name":"Operations", "directory":"Synthetic-Ops",
                 "loaded":true, "browserContextId":"ctx-ops"}})

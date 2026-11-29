@@ -43,6 +43,8 @@ pub struct Session {
     pursue_handed_back: AtomicBool,
     cancel: CancellationToken,
     last_activity: Mutex<Instant>,
+    // neo-local: the name of a profile this session loaded without selecting it. In memory only.
+    loaded_not_selected: std::sync::Mutex<Option<String>>,
 }
 
 struct DispatchState {
@@ -105,7 +107,31 @@ impl Session {
             pursue_handed_back: AtomicBool::new(false),
             cancel: CancellationToken::new(),
             last_activity: Mutex::new(now),
+            loaded_not_selected: std::sync::Mutex::new(None),
         })
+    }
+
+    // neo-local: records "loaded <name>, not selected" for the profile-load guard.
+    pub fn set_loaded_not_selected(&self, name: String) {
+        if let Ok(mut slot) = self.loaded_not_selected.lock() {
+            *slot = Some(name);
+        }
+    }
+
+    // neo-local: the profile this session loaded and never selected, if any.
+    #[must_use]
+    pub fn loaded_not_selected(&self) -> Option<String> {
+        self.loaded_not_selected
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    // neo-local: `browser_target set` or `clear` ends the "loaded, not selected" state.
+    pub fn clear_loaded_not_selected(&self) {
+        if let Ok(mut slot) = self.loaded_not_selected.lock() {
+            *slot = None;
+        }
     }
 
     #[must_use]

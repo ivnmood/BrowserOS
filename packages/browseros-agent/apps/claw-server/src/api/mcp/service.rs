@@ -633,11 +633,13 @@ impl ClawMcpService {
         // Resolve the named page now and refuse the request if it cannot be: an unresolved page would
         // leave the tab, url and title empty, and the cockpit fills empty fields from the session's
         // most-recently-active tab, which would point the banner and takeover at an unrelated page.
-        let (browser_tab_id, url, title) = match self
+        let (browser_tab_id, url, title, browser, view) = match self
             .resolve_help_page(started.session.id(), &named, naming)
             .await
         {
-            Ok((browser_tab_id, url, title)) => (Some(browser_tab_id), Some(url), Some(title)),
+            Ok((browser_tab_id, url, title, browser, view)) => {
+                (Some(browser_tab_id), Some(url), Some(title), browser, view)
+            }
             Err(message) => {
                 return CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]);
             }
@@ -658,6 +660,13 @@ impl ClawMcpService {
         let entry = self.state.help.open(started.session.id(), params).await;
         // The extension's takeover bar owns the page while the person helps.
         self.state.page_hold.quiet(&named.page).await;
+        // neo-local: show the human the right tab in a usable state, whatever its profile.
+        // Detached and time-boxed: a page stuck on a JS dialog must not delay the wait.
+        let page = named.page.clone();
+        let focus_ct = request_ct.clone();
+        tokio::spawn(async move {
+            super::help_focus::present_for_human(&browser, &view, page, &focus_ct).await;
+        });
         self.run_help_wait(started, &entry, request_ct).await
     }
 
@@ -671,7 +680,16 @@ impl ClawMcpService {
         session_id: &SessionId,
         named: &NamedPage,
         naming: PageNaming,
-    ) -> Result<(i64, String, String), String> {
+    ) -> Result<
+        (
+            i64,
+            String,
+            String,
+            Arc<browseros_core::BrowserSession>,
+            BrowserView,
+        ),
+        String,
+    > {
         let page_id = named.said;
         let Some(browser) = self.state.browser.session().await else {
             return Err(format!(
@@ -686,9 +704,9 @@ impl ClawMcpService {
             .map_err(|error| {
                 format!("request_human_help: could not resolve page {page_id}: {error}")
             })?;
-        let view = capture_view(&self.state, browser, binding, false).await;
+        let view = capture_view(&self.state, browser.clone(), binding, false).await;
         match view.page(named.page.clone()).await {
-            Ok(info) => Ok((info.tab_id.0, info.url, info.title)),
+            Ok(info) => Ok((info.tab_id.0, info.url, info.title, browser, view)),
             Err(_) => Err(naming.help_page_not_yours(page_id)),
         }
     }
@@ -1591,7 +1609,14 @@ impl ServerHandler for ClawMcpService {
         let tool_started_at = tokio::time::Instant::now();
         let tool_name = request.name.to_string();
 
-        let result = if playwright_run {
+        // neo-local: a loaded-but-unselected profile refuses the next page-creating call.
+        let neo_local_refusal = self
+            .neo_local_page_refusal(&started.session, &tool_name, &raw_args)
+            .await;
+        let neo_local_args = raw_args.clone();
+        let result = if let Some(refusal) = neo_local_refusal {
+            Ok(refusal)
+        } else if playwright_run {
             Ok(playwright::run::call(
                 &self.state,
                 &started,
@@ -1727,7 +1752,21 @@ impl ServerHandler for ClawMcpService {
             )
             .await;
         }
+        // neo-local: the profile-load guard, then the missing-session note.
+        let mut finished = finished;
+        if let Ok(done) = finished.as_mut() {
+            self.neo_local_after_call(&started.session, &tool_name, &neo_local_args, done)
+                .await;
+        }
+        let neo_local_noted = modern
+            && presented_handle.is_none()
+            && self.neo_local_had_recent_session(&started.session).await;
         let mut result = session_handle::attach(finished, modern_handle, presented_handle)?;
+        if neo_local_noted {
+            result.content.push(rmcp::model::ContentBlock::text(
+                super::neo_local_guards::MISSING_SESSION_NOTE,
+            ));
+        }
         // The tip asks the agent to close the group the server made for it, so it has no place
         // where the server makes none.
         if self.tab_grouping().is_automatic()
@@ -1739,6 +1778,63 @@ impl ServerHandler for ClawMcpService {
             ));
         }
         Ok(result.into())
+    }
+}
+
+// neo-local: guard helpers for `call_tool`, kept apart from the dispatch code.
+impl ClawMcpService {
+    /// The refusal for a page-creating call while a loaded profile is still unselected.
+    async fn neo_local_page_refusal(
+        &self,
+        session: &Session,
+        tool: &str,
+        args: &Value,
+    ) -> Option<CallToolResult> {
+        if session.loaded_not_selected().is_none()
+            || !super::neo_local_guards::is_page_creating(tool, args)
+        {
+            return None;
+        }
+        let current = super::neo_local_guards::current_target_name(&self.state, session).await;
+        super::neo_local_guards::before_call(session, tool, args, &current)
+    }
+
+    /// Records or clears the "loaded, not selected" flag from a finished tool call.
+    async fn neo_local_after_call(
+        &self,
+        session: &Session,
+        tool: &str,
+        args: &Value,
+        result: &mut CallToolResult,
+    ) {
+        if result.is_error.unwrap_or(false) {
+            return;
+        }
+        if super::neo_local_guards::is_target_change(tool, args) {
+            session.clear_loaded_not_selected();
+        } else if tool == "browser_profiles" {
+            let binding = self.state.targets.get(session.id()).await;
+            let current = super::neo_local_guards::current_target_name(&self.state, session).await;
+            super::neo_local_guards::after_profile_call(
+                session,
+                args,
+                binding
+                    .as_ref()
+                    .map(|binding| binding.intent.browser_profile_id.as_str()),
+                &current,
+                result,
+            );
+        }
+    }
+
+    /// Whether the same client and agent had a recent session, for a call that sent no `session`.
+    async fn neo_local_had_recent_session(&self, current: &Session) -> bool {
+        if self.mode().is_hosted() {
+            return false;
+        }
+        let sessions = self.state.sessions.snapshot().await;
+        super::neo_local_guards::had_recent_session(&sessions, current, tokio::time::Instant::now())
+            .await
     }
 }
 
@@ -2394,6 +2490,66 @@ mod tests {
             ),
             "{text}"
         );
+        Ok(())
+    }
+
+    // neo-local: load without set refuses `tabs new` with the hint; `browser_target set` allows it.
+    #[tokio::test]
+    async fn loading_a_profile_without_selecting_it_refuses_the_next_new_tab() -> anyhow::Result<()>
+    {
+        let service = viewport_test_service(ServerMode::Desktop).await?;
+        service.state.ultrafast.set(true);
+        let (_client, transport) = tokio::io::duplex(4096);
+        let running = rmcp::service::serve_directly(service, transport, None);
+        let call = |name: &'static str, args: Value| {
+            let running = &running;
+            async move {
+                let context =
+                    RequestContext::new(rmcp::model::RequestId::Number(1), running.peer().clone());
+                let response = running
+                    .service()
+                    .call_tool(
+                        CallToolRequestParams::new(name)
+                            .with_arguments(serde_json::from_value(args)?),
+                        context,
+                    )
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                match response {
+                    CallToolResponse::Complete(result) => Ok(serde_json::to_value(result)?),
+                    _ => anyhow::bail!("unexpected task response"),
+                }
+            }
+        };
+        let loaded = call("browser_profiles", json!({"action": "load", "name": "ops"})).await?;
+        assert_eq!(loaded["isError"], false, "{loaded}");
+        assert!(loaded.to_string().contains(
+            "Loaded ops. It is not selected: run browser_target action=\\\"set\\\" name=\\\"ops\\\" before opening pages, or your pages go to Personal."
+        ), "{loaded}");
+
+        let refused = call(
+            "tabs",
+            json!({"action": "new", "url": "https://example.com"}),
+        )
+        .await?;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(
+            refused.to_string().contains("It is not selected"),
+            "{refused}"
+        );
+
+        let set = call("browser_target", json!({"action": "set", "name": "ops"})).await?;
+        assert_eq!(set["isError"], false, "{set}");
+        let allowed = call(
+            "tabs",
+            json!({"action": "new", "url": "https://example.com"}),
+        )
+        .await?;
+        assert!(
+            !allowed.to_string().contains("It is not selected"),
+            "{allowed}"
+        );
+        running.cancel().await?;
         Ok(())
     }
 
@@ -3697,6 +3853,200 @@ mod tests {
         assert_eq!(result.is_error, Some(true));
         assert!(text_of(&result).contains("page"));
         assert!(call.state.help.get(started.session.id()).await.is_none());
+        Ok(())
+    }
+
+    // neo-local: how a help-focus test shapes the mock browser and the request token.
+    #[derive(Clone, Copy, Default)]
+    struct FocusCase {
+        fail_focus: bool,
+        hang_evaluate: bool,
+        evaluate_delay_ms: u64,
+        /// The request has already ended when the focus work reaches its activation steps.
+        ended_up_front: bool,
+    }
+
+    // neo-local: runs a help request against a connected synthetic browser and returns the CDP
+    // methods it sent after the request opened, whether the request opened, and how long the call
+    // took. Unless the case ends the request up front, the token is cancelled once the focus work
+    // has finished (its last call is the window lookup), which ends the wait.
+    async fn help_request_calls(
+        case: FocusCase,
+    ) -> anyhow::Result<(Vec<(String, Value)>, bool, std::time::Duration)> {
+        use crate::api::mcp::test_support::{ProfileConnection, current_session};
+        use std::sync::atomic::Ordering::SeqCst;
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let transport = ProfileConnection::new();
+        let browser = current_session(transport.clone());
+        browser.pages.list().await?;
+        call.state.browser.set_session_for_testing(browser).await;
+        transport.fail_help_focus.store(case.fail_focus, SeqCst);
+        transport
+            .hang_help_evaluate
+            .store(case.hang_evaluate, SeqCst);
+        transport
+            .help_evaluate_delay_ms
+            .store(case.evaluate_delay_ms, SeqCst);
+        let service = ClawMcpService::new(call.state.clone());
+        let started = service
+            .ensure_session_started(SessionId::new("mcp-help-focus"))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        // Bind the session to the eng profile, which owns tab 101 (page 1), as a profile-bound agent is.
+        call.state
+            .targets
+            .set(
+                started.session.id(),
+                ProfileConnection::binding("eng", 1, 1).intent,
+            )
+            .await?;
+        let token = CancellationToken::new();
+        if case.ended_up_front {
+            token.cancel();
+        }
+        let before = transport
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        let snapshot = || {
+            let calls = transport.calls.lock().unwrap_or_else(|p| p.into_inner());
+            calls[before..].to_vec()
+        };
+        let began = tokio::time::Instant::now();
+        let raw_args = json!({ "reason": "Enter the code", "page": 1 });
+        let request = service.call_request_human_help(&started, &raw_args, token.clone());
+        let driver = async {
+            // The focus work is detached; its last call is the window lookup. An up-front
+            // ended request skips that step, so give its normalization time to finish instead.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+            if case.ended_up_front {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            } else {
+                while !snapshot()
+                    .iter()
+                    .any(|(method, _)| method == "Browser.getWindowForTarget")
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+            token.cancel();
+        };
+        let (result, ()) = tokio::join!(request, driver);
+        let returned_in = began.elapsed();
+        assert_ne!(result.is_error, Some(true), "{}", text_of(&result));
+        let opened = call.state.help.get(started.session.id()).await.is_some();
+        Ok((snapshot(), opened, returned_in))
+    }
+
+    #[tokio::test]
+    async fn request_human_help_normalizes_the_view_then_activates_the_tab() -> anyhow::Result<()> {
+        let (calls, opened, _) = help_request_calls(FocusCase::default()).await?;
+        assert!(opened);
+        let methods: Vec<&str> = calls
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .filter(|method| {
+                matches!(
+                    *method,
+                    "Emulation.setDeviceMetricsOverride"
+                        | "Emulation.clearDeviceMetricsOverride"
+                        | "Target.activateTarget"
+                )
+            })
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "Emulation.setDeviceMetricsOverride",
+                "Emulation.clearDeviceMetricsOverride",
+                "Target.activateTarget"
+            ]
+        );
+        let set = &calls
+            .iter()
+            .find(|(method, _)| method == "Emulation.setDeviceMetricsOverride")
+            .ok_or_else(|| anyhow::anyhow!("no override"))?
+            .1;
+        assert_eq!(set["scale"], json!(1));
+        assert_eq!(set["mobile"], json!(false));
+        assert_eq!(set["width"], json!(1200.0));
+        let activate = &calls
+            .iter()
+            .find(|(method, _)| method == "Target.activateTarget")
+            .ok_or_else(|| anyhow::anyhow!("no activate"))?
+            .1;
+        assert!(activate["targetId"].is_string());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn help_focus_activates_the_tab_despite_a_hung_evaluate() -> anyhow::Result<()> {
+        let (calls, opened, _) = help_request_calls(FocusCase {
+            hang_evaluate: true,
+            ..Default::default()
+        })
+        .await?;
+        assert!(opened);
+        assert!(
+            calls
+                .iter()
+                .any(|(method, _)| method == "Target.activateTarget"),
+            "activate must still run: {calls:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn help_focus_still_clears_the_override_after_a_slow_geometry_read() -> anyhow::Result<()>
+    {
+        let (calls, _, _) = help_request_calls(FocusCase {
+            evaluate_delay_ms: 1200,
+            ..Default::default()
+        })
+        .await?;
+        let position = |name: &str| calls.iter().position(|(method, _)| method == name);
+        let set = position("Emulation.setDeviceMetricsOverride");
+        let clear = position("Emulation.clearDeviceMetricsOverride");
+        assert!(set.is_some(), "{calls:?}");
+        assert!(clear > set, "{calls:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn help_focus_skips_activation_once_the_request_has_ended() -> anyhow::Result<()> {
+        let (calls, _, returned_in) = help_request_calls(FocusCase {
+            ended_up_front: true,
+            ..Default::default()
+        })
+        .await?;
+        // The wait ends at once; the paired set and clear still complete.
+        assert!(
+            returned_in < std::time::Duration::from_millis(1500),
+            "{returned_in:?}"
+        );
+        let sent = |name: &str| calls.iter().any(|(method, _)| method == name);
+        assert!(sent("Emulation.setDeviceMetricsOverride"), "{calls:?}");
+        assert!(sent("Emulation.clearDeviceMetricsOverride"), "{calls:?}");
+        assert!(!sent("Target.activateTarget"), "{calls:?}");
+        assert!(!sent("Browser.setWindowBounds"), "{calls:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_human_help_still_opens_when_the_focus_calls_fail() -> anyhow::Result<()> {
+        let (calls, opened, _) = help_request_calls(FocusCase {
+            fail_focus: true,
+            ..Default::default()
+        })
+        .await?;
+        assert!(opened);
+        assert!(
+            calls
+                .iter()
+                .any(|(method, _)| method == "Target.activateTarget")
+        );
         Ok(())
     }
 

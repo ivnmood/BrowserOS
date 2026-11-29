@@ -28,8 +28,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -144,6 +144,14 @@ client's session with BrowserOS neo expired after sitting idle (24 hours by
 default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
 groupId on tabs action="new".
+
+Rules on this computer (neo-local):
+- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it.
+- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group.
+- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.
+- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
+- For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
+- Leave the user's tabs as they are.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
@@ -186,8 +194,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -305,6 +313,14 @@ client's session with BrowserOS neo expired after sitting idle (24 hours by
 default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
 groupId on tabs action="new".
+
+Rules on this computer (neo-local):
+- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it.
+- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group.
+- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.
+- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
+- For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
+- Leave the user's tabs as they are.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
@@ -347,8 +363,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -455,6 +471,14 @@ client's session with BrowserOS neo expired after sitting idle (24 hours by
 default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
 groupId on tabs action="new".
+
+Rules on this computer (neo-local):
+- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it.
+- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group.
+- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.
+- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
+- For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
+- Leave the user's tabs as they are.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
@@ -497,8 +521,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -608,6 +632,14 @@ client's session with BrowserOS neo expired after sitting idle (24 hours by
 default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
 groupId on tabs action="new".
+
+Rules on this computer (neo-local):
+- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it.
+- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group.
+- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.
+- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
+- For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
+- Leave the user's tabs as they are.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
@@ -650,8 +682,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -766,6 +798,14 @@ client's session with BrowserOS neo expired after sitting idle (24 hours by
 default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
 groupId on tabs action="new".
+
+Rules on this computer (neo-local):
+- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it.
+- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group.
+- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.
+- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
+- For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.
+- Leave the user's tabs as they are.
 
 If you are blocked by something only a person can do (a sign-in, a one-time code,
 a captcha, an account choice, or an approval you should not make), stop and tell
@@ -803,8 +843,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -923,6 +963,14 @@ default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
 groupId on tabs action="new".
 
+Rules on this computer (neo-local):
+- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it.
+- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group.
+- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.
+- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
+- For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.
+- Leave the user's tabs as they are.
+
 If you are blocked by something only a person can do (a sign-in, a one-time code,
 a captcha, an account choice, or an approval you should not make), stop and tell
 the user in your chat what you need. Do not keep retrying the block on your own.
@@ -959,8 +1007,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -1068,6 +1116,14 @@ default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
 groupId on tabs action="new".
 
+Rules on this computer (neo-local):
+- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it.
+- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group.
+- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.
+- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
+- For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.
+- Leave the user's tabs as they are.
+
 If you are blocked by something only a person can do (a sign-in, a one-time code,
 a captcha, an account choice, or an approval you should not make), stop and tell
 the user in your chat what you need. Do not keep retrying the block on your own.
@@ -1104,8 +1160,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -1216,6 +1272,14 @@ default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
 groupId on tabs action="new".
 
+Rules on this computer (neo-local):
+- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it.
+- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group.
+- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.
+- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
+- For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.
+- Leave the user's tabs as they are.
+
 If you are blocked by something only a person can do (a sign-in, a one-time code,
 a captcha, an account choice, or an approval you should not make), stop and tell
 the user in your chat what you need. Do not keep retrying the block on your own.
@@ -1252,8 +1316,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -1401,8 +1465,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -1550,8 +1614,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -1691,8 +1755,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -1832,8 +1896,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -1976,8 +2040,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -2120,8 +2184,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -2256,8 +2320,8 @@ another profile once for the task when needed:
   or the Default profile in use. action="clear_window" keeps the profile;
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
-  load it with browser_profiles, then use windows action="create" before opening
-  a tab. Binding itself never loads, creates or closes profiles/windows.
+  load it with browser_profiles, select it with browser_target action="set", then
+  use windows action="create" before opening a tab. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -2488,6 +2552,13 @@ client's session with BrowserOS neo expired after sitting idle (24 hours by
 default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
 groupId on tabs action="new".
+
+Rules on this computer (neo-local):
+- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group.
+- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.
+- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
+- For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
+- Leave the user's tabs as they are.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.

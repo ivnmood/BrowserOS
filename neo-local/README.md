@@ -21,6 +21,21 @@ upstream release tag:
   computer; `sync_ultrafast_with_plan()` turns them on without a plan. `pursue` ("save your
   tokens") calls BrowserOS's licensed cloud service and still needs the paid plan. Two
   `ultrafast_consent` tests that expect it off without a plan fail by design.
+- **Screenshots never change the page on screen.** A capture with `clip.scale` below 1 could
+  leave a visible tab drawn at that scale, so the page shrank into a corner and clicks
+  missed. Every capture, including raw `cdp` calls from `run`, now goes to Chromium at scale
+  1 and is resized by the server. Captures too large for that are refused with an error.
+- **Help requests bring the tab forward.** `request_human_help` resets the page's view and
+  activates its tab in whichever profile owns it, in the background, so the cockpit's
+  Help now button is not needed.
+- **Rules come from the server.** Every MCP client gets a "Rules on this computer" block in
+  `initialize`. The server refuses what breaks them:
+  - page creation after `browser_profiles load` of a profile that was not selected;
+  - raw `Browser.createWindow` and `Emulation.setDeviceMetricsOverride` in `run`.
+
+  A call without `session` from a client that had one gets a note.
+
+`PLAN.md` lists the classes of problems these patches address and what is still left.
 
 The build reports version `0.0.999`. The browser runs the highest installed server version
 and only downloads a newer one, so its updater does not replace this build.

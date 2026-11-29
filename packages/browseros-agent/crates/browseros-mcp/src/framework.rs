@@ -225,6 +225,18 @@ pub trait InnerCallHook: Send + Sync {
     /// script as a thrown error.
     fn authorize<'a>(&'a self, page: Option<u32>) -> BoxFuture<'a, Result<(), String>>;
 
+    /// neo-local: called before a script sends a raw CDP method (`browser.cdp`, `page.cdp`).
+    /// `Err(reason)` refuses it and the reason is thrown to the script.
+    fn before_raw_cdp<'a>(&'a self, _cdp_method: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// neo-local: called right before a script creates a page (`browser.open`, `pages.newPage`).
+    /// `Err(reason)` refuses it and the reason is thrown to the script.
+    fn before_page_create<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Called just before a primitive that addresses `page` runs, after `authorize`. The host may
     /// show that the page is being worked on, or refuse with `Err(reason)`, thrown to the script.
     /// Every `Ok` is followed by [`InnerCallHook::end_page_work`].

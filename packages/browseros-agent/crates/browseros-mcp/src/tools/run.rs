@@ -990,6 +990,23 @@ fn install_globals<'js>(
     Ok(())
 }
 
+// neo-local: raw CDP methods that open a page; `before_page_create` gates them like `newPage`.
+fn raw_cdp_method<'a>(method: &str, args: &'a [Value]) -> Option<&'a str> {
+    match method {
+        "cdp" => args.first(),
+        "cdpJsonForPage" => args.get(1),
+        _ => None,
+    }
+    .and_then(Value::as_str)
+}
+
+fn creates_page_via_cdp(method: &str, args: &[Value]) -> bool {
+    matches!(
+        raw_cdp_method(method, args),
+        Some("Browser.createTab" | "Browser.createWindow" | "Target.createTarget")
+    )
+}
+
 impl BrowserBridge {
     /// The page a primitive works on and the method a host classifies it by. Raw CDP is named by
     /// the CDP method it sends (`cdp:Page.navigate`), and a raw call to a page session is
@@ -1073,6 +1090,13 @@ impl BrowserBridge {
         let recorded_args = Value::Array(args.clone());
         if let Some(hook) = &self.ctx.inner_call_hook {
             hook.authorize(page).await?;
+            // neo-local: raw CDP that creates a tab, window or target is page creation too.
+            if let Some(cdp_method) = raw_cdp_method(method, &args) {
+                hook.before_raw_cdp(cdp_method).await?;
+            }
+            if creates_page_via_cdp(method, &args) {
+                hook.before_page_create().await?;
+            }
             if let Some(card_page) = self.card_fill_page(method, &args).await {
                 hook.hold_card_data(card_page).await;
             }
@@ -1225,6 +1249,10 @@ impl BrowserBridge {
                 Ok(BrowserCallValue::Json(Value::Array(values)))
             }
             "pages.newPage" => {
+                // neo-local: the host may refuse page creation (see `before_page_create`).
+                if let Some(hook) = &self.ctx.inner_call_hook {
+                    hook.before_page_create().await?;
+                }
                 let url = string_arg(&args, 0, "url")?;
                 let opts = optional_object_arg(&args, 1)?;
                 if opts.is_some_and(|options| options.contains_key("hidden")) {
@@ -2644,6 +2672,96 @@ mod tests {
         let mut ctx = test_ctx();
         ctx.inner_call_hook = Some(Arc::new(MockHook(log)));
         ctx
+    }
+
+    // neo-local: a host that refuses page creation stops `browser.open` and `pages.newPage`.
+    struct NoNewPages;
+
+    impl InnerCallHook for NoNewPages {
+        fn authorize<'a>(&'a self, _page: Option<u32>) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn before_page_create<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("no new pages".to_string()) })
+        }
+
+        fn record<'a>(&'a self, _record: InnerCallRecord<'a>) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn on_page_created<'a>(&'a self, _page_id: u32) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    // neo-local: the host can refuse any raw CDP method before it is sent.
+    struct NoRawCdp;
+
+    impl InnerCallHook for NoRawCdp {
+        fn authorize<'a>(&'a self, _page: Option<u32>) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn before_raw_cdp<'a>(&'a self, cdp_method: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move { Err(format!("raw {cdp_method} refused")) })
+        }
+
+        fn record<'a>(&'a self, _record: InnerCallRecord<'a>) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn on_page_created<'a>(&'a self, _page_id: u32) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn run_raw_cdp_is_offered_to_the_host_before_it_is_sent() -> anyhow::Result<()> {
+        let connection = Arc::new(RunFakeConnection::new());
+        let mut ctx = test_ctx_for(connection, BrowserToolDefaults::default());
+        ctx.inner_call_hook = Some(Arc::new(NoRawCdp));
+        let result = run_tool_with_ctx(
+            "return await browser.cdp('Browser.createWindow', {})",
+            None,
+            &ctx,
+        )
+        .await?;
+        assert!(format!("{result:?}").contains("raw Browser.createWindow refused"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_raw_cdp_page_creation_is_refused_by_the_host_hook() -> anyhow::Result<()> {
+        let connection = Arc::new(RunFakeConnection::new());
+        let mut ctx = test_ctx_for(connection.clone(), BrowserToolDefaults::default());
+        ctx.inner_call_hook = Some(Arc::new(NoNewPages));
+        for code in [
+            "return await browser.cdp('Browser.createTab', {url: 'https://x.example'})",
+            "return await browser.cdp('Target.createTarget', {url: 'https://x.example'})",
+            "return await browser.cdp('Browser.createWindow', {})",
+        ] {
+            let result = run_tool_with_ctx(code, None, &ctx).await?;
+            assert!(format!("{result:?}").contains("no new pages"), "{code}");
+        }
+        assert!(connection.create_tab_params().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_page_creation_is_refused_by_the_host_hook() -> anyhow::Result<()> {
+        let connection = Arc::new(RunFakeConnection::new());
+        let mut ctx = test_ctx_for(connection.clone(), BrowserToolDefaults::default());
+        ctx.inner_call_hook = Some(Arc::new(NoNewPages));
+        for code in [
+            "return await browser.pages.newPage('https://new.example')",
+            "const open = browser['open']; return await open('https://new.example')",
+        ] {
+            let result = run_tool_with_ctx(code, None, &ctx).await?;
+            assert!(format!("{result:?}").contains("no new pages"), "{code}");
+        }
+        assert!(connection.create_tab_params().is_empty());
+        Ok(())
     }
 
     #[tokio::test]
