@@ -37,6 +37,56 @@ pub type AfterPageRemoved = Box<dyn FnOnce() + Send>;
 /// destruction as deferred work, which runs after unlocking and before on_page_detached.
 pub type OnPageRemoved = Arc<dyn Fn(&PageInfo) -> AfterPageRemoved + Send + Sync>;
 
+/// neo-local: how long a failed page open waits for the cleanup close of its tab.
+const CREATED_TAB_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// neo-local: a tab `Browser.createTab` returned that is not yet handed to a caller. The code
+/// that creates the tab runs its fallible part in an inner async fn and awaits
+/// [`Self::close_if_armed`] once on its error path; [`Self::disarm`] on success. Dropping an
+/// armed guard (a cancelled open) closes the tab from a spawned task, since drop cannot await.
+pub(crate) struct CreatedTabGuard {
+    tab_id: i64,
+    cdp: Arc<dyn CdpConnection>,
+    armed: bool,
+}
+
+impl CreatedTabGuard {
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(crate) async fn close_if_armed(&mut self) {
+        if std::mem::take(&mut self.armed) {
+            close_created_tab(self.cdp.clone(), self.tab_id).await;
+        }
+    }
+}
+
+impl Drop for CreatedTabGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (cdp, tab_id) = (self.cdp.clone(), self.tab_id);
+        runtime.spawn(close_created_tab(cdp, tab_id));
+    }
+}
+
+/// neo-local: best-effort close of a tab that was created and then not handed out. Bounded to
+/// two seconds; a failed close is logged, never returned.
+async fn close_created_tab(cdp: Arc<dyn CdpConnection>, tab_id: i64) {
+    let root = ProtocolSession::root(cdp);
+    let close = root.send::<_, Value>("Browser.closeTab", json!({ "tabId": tab_id }));
+    match tokio::time::timeout(CREATED_TAB_CLOSE_TIMEOUT, close).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => warn!("failed to close tab {tab_id} left by a failed page open: {err}"),
+        Err(_) => warn!("timed out closing tab {tab_id} left by a failed page open"),
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PageManagerHooks {
     pub on_session_attached: Option<OnSessionAttached>,
@@ -549,6 +599,26 @@ impl PageManager {
         let created: NativeTabReply = root
             .send("Browser.createTab", Value::Object(params))
             .await?;
+        // neo-local: from here on every error closes the tab it created.
+        let mut guard = self.created_tab_guard(created.tab.tab_id);
+        let result = self
+            .finish_new_page(root, created, epoch, opts.tab_group_id)
+            .await;
+        match &result {
+            Ok(_) => guard.disarm(),
+            Err(_) => guard.close_if_armed().await,
+        }
+        result
+    }
+
+    /// The part of [`Self::new_page_info`] that can fail once the tab exists.
+    async fn finish_new_page(
+        &self,
+        root: ProtocolSession,
+        created: NativeTabReply,
+        epoch: u64,
+        tab_group_id: Option<String>,
+    ) -> Result<(PageCreation, PageInfo), CoreError> {
         let creation = self
             .register_created(created.tab, BLANK_URL, epoch, None)
             .await?;
@@ -579,7 +649,7 @@ impl PageManager {
         let mut tab = tab
             .ok_or_else(|| CoreError::Message(format!("Tab {tab_id} not found after creation")))?;
 
-        if let Some(group_id) = opts.tab_group_id {
+        if let Some(group_id) = tab_group_id {
             // The readiness loop can await registry locks and sleeps. Refresh the ORIGINAL
             // incarnation before the final native-tab mutation, never resolve its ID anew.
             let before: NativeTabReply = root
@@ -702,6 +772,15 @@ impl PageManager {
         }
         state.pages.insert(fresh.page_id.clone(), fresh.clone());
         Ok(())
+    }
+
+    /// neo-local: guards a tab this manager just created; see [`CreatedTabGuard`].
+    pub(crate) fn created_tab_guard(&self, tab_id: i64) -> CreatedTabGuard {
+        CreatedTabGuard {
+            tab_id,
+            cdp: self.cdp.clone(),
+            armed: true,
+        }
     }
 
     pub async fn close(&self, page_id: PageId) -> Result<(), CoreError> {
@@ -1478,6 +1557,114 @@ mod tests {
             [page],
             "only the later listing detached the page"
         );
+        Ok(())
+    }
+
+    // neo-local: every error after `Browser.createTab` closes the tab it created.
+    #[tokio::test]
+    async fn new_page_info_closes_the_created_tab_when_the_readback_fails()
+    -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([
+            (
+                "Browser.createTab",
+                json!({ "tab": tab_json(7, "target-7") }),
+            ),
+            // The readback names another target: the tab was replaced under the creation.
+            (
+                "Browser.getTabInfo",
+                json!({ "tab": tab_json(7, "other-target") }),
+            ),
+            ("Browser.closeTab", json!({})),
+        ]);
+        let manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        assert!(
+            manager
+                .new_page_info(NewPageOptions::default())
+                .await
+                .is_err()
+        );
+        let closes = connection
+            .calls()?
+            .into_iter()
+            .filter(|call| call.method == "Browser.closeTab")
+            .collect::<Vec<_>>();
+        assert_eq!(closes.len(), 1, "the created tab was closed");
+        assert_eq!(closes[0].params["tabId"], 7);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_cleanup_close_still_returns_the_original_error() -> Result<(), Box<dyn Error>>
+    {
+        // No closeTab reply is scripted, so the cleanup close fails and is only logged.
+        let connection = TestConnection::new([
+            (
+                "Browser.createTab",
+                json!({ "tab": tab_json(7, "target-7") }),
+            ),
+            (
+                "Browser.getTabInfo",
+                json!({ "tab": tab_json(7, "other-target") }),
+            ),
+        ]);
+        let manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        assert!(
+            manager
+                .new_page_info(NewPageOptions::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            connection
+                .calls()?
+                .iter()
+                .any(|call| call.method == "Browser.closeTab")
+        );
+        Ok(())
+    }
+
+    // neo-local: a cancelled open (the caller drops the future) still closes the created tab.
+    #[tokio::test]
+    async fn a_cancelled_page_open_closes_the_created_tab() -> Result<(), Box<dyn Error>> {
+        let inner = TestConnection::new([
+            (
+                "Browser.createTab",
+                json!({ "tab": tab_json(7, "target-7") }),
+            ),
+            ("Browser.closeTab", json!({})),
+        ]);
+        let connection = std::sync::Arc::new(HoldingConnection::new(
+            inner.clone(),
+            &["Browser.getTabInfo"],
+        ));
+        let readback = connection.hold("Browser.getTabInfo")?;
+        let manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        {
+            let open = manager.new_page_info(NewPageOptions::default());
+            tokio::pin!(open);
+            tokio::select! {
+                _ = &mut open => return Err("the open finished while held".into()),
+                () = readback.sent.notified() => {}
+            }
+            // `open` is dropped here, after `Browser.createTab` answered.
+        }
+        for _ in 0..100 {
+            if inner
+                .calls()?
+                .iter()
+                .any(|call| call.method == "Browser.closeTab")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let closes = inner
+            .calls()?
+            .into_iter()
+            .filter(|call| call.method == "Browser.closeTab")
+            .collect::<Vec<_>>();
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0].params["tabId"], 7);
         Ok(())
     }
 }

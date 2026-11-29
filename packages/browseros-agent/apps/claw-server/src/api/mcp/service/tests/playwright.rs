@@ -459,7 +459,7 @@ async fn human_help_translates_native_tab_ids_and_returns_them_after_resolution(
     let result = service
         .call_request_human_help(
             &started,
-            &json!({"page":104, "reason":"Enter the code"}),
+            &json!({"page":104, "reason":"Enter the code", "instructions":"1. Type the code from the SMS and press Continue."}),
             cancelled,
         )
         .await;

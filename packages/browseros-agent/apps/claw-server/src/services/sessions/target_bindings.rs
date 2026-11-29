@@ -276,6 +276,11 @@ impl TargetBindings {
         Ok(())
     }
 
+    // neo-local: true when some task, live or from before a restart, has claimed the group.
+    pub(crate) async fn group_is_claimed(&self, group: &str) -> bool {
+        self.records.lock().await.groups.contains_key(group)
+    }
+
     pub(crate) async fn owns_group(&self, session: &SessionId, group: &str) -> bool {
         let records = self.records.lock().await;
         records

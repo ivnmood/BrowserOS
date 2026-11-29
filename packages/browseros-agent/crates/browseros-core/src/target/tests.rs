@@ -39,6 +39,10 @@ struct Fixture {
     move_group_on_tab_read: Option<(usize, i64)>,
     epoch_after_profiles: bool,
     fail_load: bool,
+    /// neo-local: `Browser.getTabInfo` fails, so a created tab cannot be read back.
+    fail_tab_info: bool,
+    /// neo-local: the connection epoch moves on the first call after a tab is created.
+    reconnect_on_create: bool,
     /// What `Page.navigate` answers, for a load that fails or downloads.
     navigate_reply: Option<Value>,
     /// Reconciles the newest tab onto this target as soon as something attaches to it: the
@@ -123,6 +127,8 @@ impl Native {
                 move_group_on_tab_read: None,
                 epoch_after_profiles: false,
                 fail_load: false,
+                fail_tab_info: false,
+                reconnect_on_create: false,
                 navigate_reply: None,
                 replace_newest_on_attach: None,
             }),
@@ -170,6 +176,25 @@ impl Native {
             params: params.clone(),
             session: session.cloned(),
         });
+        if state.reconnect_on_create
+            && matches!(method, "Browser.getTabs" | "Browser.getTabInfo")
+            && state
+                .calls
+                .iter()
+                .skip_while(|call| call.method != "Browser.createTab")
+                .filter(|call| {
+                    matches!(
+                        call.method.as_str(),
+                        "Browser.getTabs" | "Browser.getTabInfo"
+                    )
+                })
+                .count()
+                >= 2
+        {
+            // neo-local: the connection is remade right after a tab was created.
+            state.reconnect_on_create = false;
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
         // The real native resolver rejects dual selectors (-32602), even when they identify
         // the same tab. A permissive OR lookup hid invalid bound-facade close/move requests.
         if matches!(
@@ -204,6 +229,12 @@ impl Native {
                 json!({"tabs":state.tabs.iter().filter(|tab|params.get("windowId").is_none_or(|id|*id == tab["windowId"])).collect::<Vec<_>>()})
             }
             "Browser.getTabGroups" => json!({"groups":state.groups}),
+            "Browser.getTabInfo" if state.fail_tab_info => {
+                return Err(CdpError::Protocol {
+                    code: -32000,
+                    message: "tab info unavailable".into(),
+                });
+            }
             "Browser.getTabInfo" => {
                 json!({"tab":state.tabs.iter().find(|tab|params.get("tabId").is_some_and(|id|*id == tab["tabId"]) || params.get("targetId").is_some_and(|id|*id == tab["targetId"])).ok_or(CdpError::SessionGone)?})
             }
@@ -3911,5 +3942,46 @@ async fn raw_capture_guards_oversized_clips_and_labels_reencoded_webp() -> TestR
         .await?;
     let raw: Value = serde_json::from_str(&raw)?;
     assert_eq!(raw["mimeType"], "image/png");
+    Ok(())
+}
+
+// neo-local: a page open that fails after `Browser.createTab` closes the tab it created.
+#[tokio::test]
+async fn open_page_closes_the_created_tab_when_the_scoped_adoption_fails() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let before = native.lock().tabs.len();
+    native.lock().reconnect_on_create = true;
+    let result = scoped
+        .open_page("https://created.test", NewPageOptions::default())
+        .await;
+    assert!(result.is_err(), "the readback failure is still returned");
+    assert_eq!(native.calls("Browser.createTab").len(), 1);
+    assert_eq!(
+        native.calls("Browser.closeTab").len(),
+        1,
+        "the created tab is closed on the error path"
+    );
+    assert_eq!(native.lock().tabs.len(), before, "no blank tab is left");
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_page_closes_the_created_tab_when_the_unbound_readback_fails() -> TestResult {
+    let native = Native::new();
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+    let unbound = BrowserView::unbound(session, None);
+    let before = native.lock().tabs.len();
+    native.lock().fail_tab_info = true;
+    let result = unbound
+        .open_page("https://created.test", NewPageOptions::default())
+        .await;
+    assert!(result.is_err());
+    assert_eq!(native.calls("Browser.closeTab").len(), 1);
+    assert_eq!(native.lock().tabs.len(), before);
     Ok(())
 }

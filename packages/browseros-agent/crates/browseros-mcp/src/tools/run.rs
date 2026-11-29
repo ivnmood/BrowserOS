@@ -1286,6 +1286,10 @@ impl BrowserBridge {
             }
             "pages.close" => {
                 let page_id = page_arg(&args, 0)?;
+                // neo-local: the host decides whose page this is before it closes.
+                if let Some(hook) = &self.ctx.inner_call_hook {
+                    hook.before_page_close(page_id.0).await?;
+                }
                 self.control
                     .race(self.ctx.browser.close_page(page_id))
                     .await?;
@@ -2714,6 +2718,45 @@ mod tests {
         fn on_page_created<'a>(&'a self, _page_id: u32) -> BoxFuture<'a, ()> {
             Box::pin(async {})
         }
+    }
+
+    // neo-local: a host that refuses page closes stops `pages.close` and `page.close()`.
+    struct NoPageClose;
+
+    impl InnerCallHook for NoPageClose {
+        fn authorize<'a>(&'a self, _page: Option<u32>) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn before_page_close<'a>(&'a self, page: u32) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move { Err(format!("close of page {page} refused")) })
+        }
+
+        fn record<'a>(&'a self, _record: InnerCallRecord<'a>) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn on_page_created<'a>(&'a self, _page_id: u32) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn run_page_close_is_offered_to_the_host_before_it_is_sent() -> anyhow::Result<()> {
+        let connection = Arc::new(RunFakeConnection::new());
+        let mut ctx = test_ctx_for(connection, BrowserToolDefaults::default());
+        ctx.inner_call_hook = Some(Arc::new(NoPageClose));
+        for code in [
+            "return await browser.pages.close(7)",
+            "const c = browser.pages.close; return await c(7)",
+        ] {
+            let result = run_tool_with_ctx(code, None, &ctx).await?;
+            assert!(
+                format!("{result:?}").contains("close of page 7 refused"),
+                "{code}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

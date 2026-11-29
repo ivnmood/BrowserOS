@@ -78,7 +78,7 @@ const SAVE_SKILL_DESCRIPTION: &str = "When you finish a repeatable browser task 
 pub(super) const MARK_SKILL_RUN_TOOL_NAME: &str = "mark_skill_run";
 const MARK_SKILL_RUN_DESCRIPTION: &str = "Mark this browser session as a run of a saved skill so BrowserOS neo records the run and its cost once the session ends. Call this once, at the start, when you are running a skill, with the skill's name.";
 pub(super) const REQUEST_HELP_TOOL_NAME: &str = "request_human_help";
-const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a page when you hit something only a person can do: a sign-in, a one-time code, a captcha, an account choice, or an approval you should not make yourself. Pass `page` (the id of the page that needs the person, the same number you use with snapshot and act) and a short `reason` (what you need); optionally `details` (what the human should know), a `resumeHint` (what you will do after, so the human knows the task continues), and a `kind` (login, captcha, approval, other). This blocks for a short while and returns a status. If the status is \"waiting\", call await_human_help to keep waiting; do nothing else on the page until the status is \"resolved\". The cockpit shows your request so a human can take over that tab and hand control back.";
+const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a page when you hit something only a person can do: a sign-in, a one-time code, a captcha, an account choice, or an approval you should not make yourself. Pass `page` (the id of the page that needs the person, the same number you use with snapshot and act) a short `reason` (what you need) and `instructions` (numbered steps for the person, in the language the user writes to you in: say exactly what to click or type, translate any on-page text, and say how to finish). Also repeat the same steps in your chat reply to the user. Optionally pass `details` (what the human should know), a `resumeHint` (what you will do after, so the human knows the task continues), and a `kind` (login, captcha, approval, other). This blocks for a short while and returns a status. If the status is \"waiting\", call await_human_help to keep waiting; do nothing else on the page until the status is \"resolved\". The cockpit shows your request so a human can take over that tab and hand control back.";
 pub(super) const AWAIT_HELP_TOOL_NAME: &str = "await_human_help";
 const AWAIT_HELP_DESCRIPTION: &str = "Keep waiting on an open human-help request. Call this repeatedly after request_human_help until the status is \"resolved\" (the human handed control back), \"cancelled\" (the run was stopped), or \"timed_out\" (no human responded in time). Do nothing else on the page while waiting.";
 /// For an agent whose cached tool list still offers request_human_help after the user turned
@@ -630,6 +630,16 @@ impl ClawMcpService {
                 return CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]);
             }
         };
+        // neo-local: the person must be told exactly what to do, in their language.
+        let instructions = match help_instructions(
+            string_arg("instructions").as_deref(),
+            string_arg("details").as_deref(),
+        ) {
+            Ok(text) => text,
+            Err(message) => {
+                return CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]);
+            }
+        };
         // Resolve the named page now and refuse the request if it cannot be: an unresolved page would
         // leave the tab, url and title empty, and the cockpit fills empty fields from the session's
         // most-recently-active tab, which would point the banner and takeover at an unrelated page.
@@ -647,7 +657,7 @@ impl ClawMcpService {
         let params = HelpOpenParams {
             request_id: format!("help-{}", Ulid::new()),
             reason: reason.to_string(),
-            details: string_arg("details"),
+            details: Some(instructions),
             resume_hint: string_arg("resumeHint"),
             kind: raw_args
                 .get("kind")
@@ -667,7 +677,18 @@ impl ClawMcpService {
         tokio::spawn(async move {
             super::help_focus::present_for_human(&browser, &view, page, &focus_ct).await;
         });
-        self.run_help_wait(started, &entry, request_ct).await
+        let mut result = self.run_help_wait(started, &entry, request_ct).await;
+        // neo-local: the person reads the agent's chat as well as the cockpit.
+        let waiting = result
+            .structured_content
+            .as_ref()
+            .and_then(|data| data.get("status"))
+            .and_then(Value::as_str)
+            == Some("waiting");
+        if waiting && !result.is_error.unwrap_or(false) {
+            super::neo_local_guards::add_note(&mut result, HELP_TELL_USER_NOTE);
+        }
+        result
     }
 
     /// The tab, url and title of the page the agent named for its help request, so takeover brings the
@@ -1610,9 +1631,20 @@ impl ServerHandler for ClawMcpService {
         let tool_name = request.name.to_string();
 
         // neo-local: a loaded-but-unselected profile refuses the next page-creating call.
-        let neo_local_refusal = self
+        let mut neo_local_refusal = self
             .neo_local_page_refusal(&started.session, &tool_name, &raw_args)
             .await;
+        // neo-local: an agent closes or changes only its own tabs and groups.
+        if neo_local_refusal.is_none() && !self.mode().is_hosted() {
+            neo_local_refusal = super::neo_local_guards::close_refusal(
+                &self.state,
+                &started.session,
+                &tool_name,
+                &raw_args,
+            )
+            .await
+            .map(|text| CallToolResult::error(vec![rmcp::model::ContentBlock::text(text)]));
+        }
         let neo_local_args = raw_args.clone();
         let result = if let Some(refusal) = neo_local_refusal {
             Ok(refusal)
@@ -2029,6 +2061,10 @@ fn request_help_tool() -> Tool {
                 "type": "string",
                 "description": "A short line saying what you need a human to do, e.g. \"Enter the LinkedIn verification code\"."
             },
+            "instructions": {
+                "type": "string",
+                "description": "Numbered steps for the person, written in the language the user writes to you in. Translate any on-page text they need, such as a captcha prompt in Chinese. Name exactly what to click or type, and where: the position in a grid, the button label with its translation, the field. Say how to finish, for example which button submits."
+            },
             "details": {
                 "type": "string",
                 "description": "What the human should know to help, e.g. where the code was sent."
@@ -2043,7 +2079,7 @@ fn request_help_tool() -> Tool {
                 "description": "The kind of help, used for the cockpit icon."
             }
         },
-        "required": ["page", "reason"]
+        "required": ["page", "reason", "instructions"]
     }) else {
         unreachable!();
     };
@@ -2087,6 +2123,29 @@ fn help_kind_from_str(value: &str) -> Option<HelpRequestKind> {
         "approval" => Some(HelpRequestKind::Approval),
         "other" => Some(HelpRequestKind::Other),
         _ => None,
+    }
+}
+
+// neo-local: appended to the request_human_help result while the person is being waited for.
+const HELP_TELL_USER_NOTE: &str =
+    "Tell the user these steps in your chat now, in their language, if you have not already.";
+
+const HELP_INSTRUCTIONS_MIN_CHARS: usize = 12;
+
+const HELP_INSTRUCTIONS_REQUIRED: &str = "request_human_help: \"instructions\" is required: numbered steps in the user's language that say exactly what to click or type and how to finish. Translate any foreign text on the page (read it with snapshot or a screenshot first).";
+
+/// The text the cockpit shows for a help request: `instructions` (or, for older callers, a long
+/// enough `details`), followed by `details` when both were given.
+fn help_instructions(instructions: Option<&str>, details: Option<&str>) -> Result<String, String> {
+    let long_enough = |text: &str| text.chars().count() >= HELP_INSTRUCTIONS_MIN_CHARS;
+    match (instructions, details) {
+        // `instructions` that were given are judged on their own, never swapped for `details`.
+        (Some(steps), _) if !long_enough(steps) => Err(HELP_INSTRUCTIONS_REQUIRED.to_string()),
+        (Some(steps), Some(details)) if steps != details => Ok(format!("{steps}\n\n{details}")),
+        (Some(steps), _) => Ok(steps.to_string()),
+        // An older caller that sent only a long enough `details`.
+        (None, Some(details)) if long_enough(details) => Ok(details.to_string()),
+        _ => Err(HELP_INSTRUCTIONS_REQUIRED.to_string()),
     }
 }
 
@@ -3845,7 +3904,7 @@ mod tests {
         let result = service
             .call_request_human_help(
                 &started,
-                &json!({ "reason": "Enter the code", "page": 1 }),
+                &json!({ "reason": "Enter the code", "page": 1, "instructions": HELP_TEST_STEPS }),
                 CancellationToken::new(),
             )
             .await;
@@ -3914,7 +3973,8 @@ mod tests {
             calls[before..].to_vec()
         };
         let began = tokio::time::Instant::now();
-        let raw_args = json!({ "reason": "Enter the code", "page": 1 });
+        let raw_args =
+            json!({ "reason": "Enter the code", "page": 1, "instructions": HELP_TEST_STEPS });
         let request = service.call_request_human_help(&started, &raw_args, token.clone());
         let driver = async {
             // The focus work is detached; its last call is the window lookup. An up-front
@@ -3937,7 +3997,80 @@ mod tests {
         let returned_in = began.elapsed();
         assert_ne!(result.is_error, Some(true), "{}", text_of(&result));
         let opened = call.state.help.get(started.session.id()).await.is_some();
+        // neo-local: the cockpit shows the steps, and the agent is told to repeat them in chat.
+        if let Some(shown) = call
+            .state
+            .help
+            .snapshot(started.session.id(), Some(1), None, None)
+            .await
+        {
+            assert_eq!(shown.details.as_deref(), Some(HELP_TEST_STEPS));
+        }
+        if result
+            .structured_content
+            .as_ref()
+            .is_some_and(|data| data["status"] == "waiting")
+        {
+            assert!(text_of(&result).contains(HELP_TELL_USER_NOTE));
+        }
         Ok((snapshot(), opened, returned_in))
+    }
+
+    // neo-local
+    const HELP_TEST_STEPS: &str =
+        "1. Click the tile with the cat.\n2. Press Verify (\u{9a8c}\u{8bc1}).";
+
+    // neo-local
+    #[tokio::test]
+    async fn request_human_help_requires_instructions() -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state);
+        let started = service
+            .ensure_session_started(SessionId::new("mcp-help-instructions"))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        for args in [
+            json!({ "reason": "Solve it", "page": 1 }),
+            json!({ "reason": "Solve it", "page": 1, "instructions": "1. Click." }),
+            // Present but too short: refused even though `details` is long enough.
+            json!({ "reason": "Solve it", "page": 1, "instructions": "1. Click.", "details": "The code was sent by SMS to the phone." }),
+            json!({ "reason": "Solve it", "page": 1, "details": "short" }),
+        ] {
+            let result = service
+                .call_request_human_help(&started, &args, CancellationToken::new())
+                .await;
+            assert_eq!(result.is_error, Some(true), "{args}");
+            assert!(
+                text_of(&result).contains("\"instructions\" is required"),
+                "{}",
+                text_of(&result)
+            );
+        }
+        Ok(())
+    }
+
+    // neo-local
+    #[test]
+    fn help_instructions_accept_details_and_join_both() {
+        let long = "1. Click the tile with the cat, then press Verify.";
+        assert_eq!(help_instructions(Some(long), None), Ok(long.to_string()));
+        // An older caller that sent only a long `details` still passes.
+        assert_eq!(help_instructions(None, Some(long)), Ok(long.to_string()));
+        assert_eq!(
+            help_instructions(Some(long), Some("The code was sent by SMS to the phone.")),
+            Ok(format!("{long}\n\nThe code was sent by SMS to the phone."))
+        );
+        assert!(help_instructions(Some("too short"), Some("tiny")).is_err());
+        assert!(help_instructions(Some("1. Click."), Some(long)).is_err());
+        // Short steps in Chinese pass: 12 characters, not 12 bytes.
+        assert!(
+            help_instructions(
+                Some("1. \u{70b9}\u{51fb}\u{732b}\u{56fe}\u{7247}\u{ff0c}2. \u{63d0}\u{4ea4}"),
+                None
+            )
+            .is_ok()
+        );
+        assert!(help_instructions(None, None).is_err());
     }
 
     #[tokio::test]

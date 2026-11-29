@@ -26,7 +26,7 @@ use surface::{Admission, Surface};
 use tokio::sync::watch;
 
 const SESSION_DESCRIPTION: &str = "Opaque logical task handle. When a client has no transport session, the server returns it in every result. Pass it as session on later calls to keep the same SDK task. Find its pages with context.pages() and page.taskId. Omit it on the first call or to start a separate task after Stop; a stopped handle stays stopped.";
-pub(in crate::api::mcp::service) const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a tab for sign-in, a one-time code, a captcha, an account choice, or an approval. Pass page.tabId from a run script as page, a short reason, and optionally details, resumeHint and kind. This waits briefly and returns the same tab id as page. If status is waiting, call await_human_help until resolved, cancelled or timed_out. Do nothing else on that tab while waiting.";
+pub(in crate::api::mcp::service) const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a tab for sign-in, a one-time code, a captcha, an account choice, or an approval. Pass page.tabId from a run script as page, a short reason, instructions (numbered steps for the person, in the language the user writes to you in, naming exactly what to click or type and how to finish) and optionally details, resumeHint and kind. Also repeat the same steps in your chat reply to the user. This waits briefly and returns the same tab id as page. If status is waiting, call await_human_help until resolved, cancelled or timed_out. Do nothing else on that tab while waiting.";
 const AGENT_NAME_TASK_SENTENCE_PLAYWRIGHT: &str =
     "Name your task with neo.createTask(name) in run.";
 

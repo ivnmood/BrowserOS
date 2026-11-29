@@ -70,6 +70,19 @@ impl InnerCallHook for ScriptInnerCallHook {
             {
                 return Err(self.neo_local_refusal_text(&identity.session).await);
             }
+            // neo-local: a script closes or changes only its own task's tabs and groups too.
+            if let Some(identity) = self.identity()
+                && !self.call.state.config.mode.is_hosted()
+                && let Some(text) = super::neo_local_guards::close_refusal(
+                    &self.call.state,
+                    &identity.session,
+                    tool_name,
+                    args,
+                )
+                .await
+            {
+                return Err(text);
+            }
             // MCP retains this opaque RAII guard through handler and readback,
             // then drops it before child auditing. The mutex supplies ordering;
             // it never replaces the immutable BrowserView's deep scope guards.
@@ -141,12 +154,40 @@ impl InnerCallHook for ScriptInnerCallHook {
             if cdp_method == "Browser.createWindow" {
                 return Err(CREATE_WINDOW_REFUSAL.to_string());
             }
+            // neo-local: raw close and regroup calls skip the ownership guard of the tools.
+            if super::neo_local_guards::is_raw_close_method(cdp_method) {
+                return Err(super::neo_local_guards::raw_close_refusal(cdp_method));
+            }
             // Checked here too, not only in begin_page_work: this hook runs for every
             // raw method, even one whose session the bridge cannot map to a page.
             if is_device_metrics_override(&format!("cdp:{cdp_method}")) {
                 return Err(DEVICE_METRICS_REFUSAL.to_string());
             }
             Ok(())
+        })
+    }
+
+    // neo-local: `pages.close` and `page.close()` ask here, so a script closes only what its own
+    // task owns, as the `tabs` tool does.
+    fn before_page_close<'a>(&'a self, page: u32) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let Some(identity) = self.identity() else {
+                return Ok(());
+            };
+            if self.call.state.config.mode.is_hosted() {
+                return Ok(());
+            }
+            match super::neo_local_guards::close_refusal(
+                &self.call.state,
+                &identity.session,
+                "tabs",
+                &json!({"action": "close", "page": page}),
+            )
+            .await
+            {
+                Some(text) => Err(text),
+                None => Ok(()),
+            }
         })
     }
 
@@ -868,6 +909,73 @@ mod tests {
                 .before_raw_cdp("Browser.createWindow")
                 .await
                 .is_ok()
+        );
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn raw_close_methods_are_refused_on_desktop_and_allowed_when_hosted() -> anyhow::Result<()>
+    {
+        use crate::api::mcp::test_support::tool_call_in_mode;
+        use crate::config::ServerMode;
+        let desktop =
+            tool_call_in_mode("run", json!({"code": "return 1"}), ServerMode::Desktop).await?;
+        let hosted =
+            tool_call_in_mode("run", json!({"code": "return 1"}), ServerMode::Hosted).await?;
+        for method in [
+            "Browser.closeTab",
+            "Target.closeTarget",
+            "Browser.closeTabGroup",
+            "Browser.updateTabGroup",
+            "Browser.removeTabsFromGroup",
+            "Browser.ungroupTabs",
+            "Browser.closeWindow",
+            "Page.close",
+            "Browser.addTabsToGroup",
+            "Browser.createTabGroup",
+            "Browser.moveTabs",
+        ] {
+            let refused = hook_for(&desktop).before_raw_cdp(method).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .err()
+                    .is_some_and(|text| text.contains("browser.pages.close(page)")),
+                "{method}: {refused:?}"
+            );
+            assert!(hook_for(&hosted).before_raw_cdp(method).await.is_ok());
+        }
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn a_script_closes_its_own_page_but_not_another_tasks() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::tool_call_in_mode;
+        use crate::config::ServerMode;
+        let call =
+            tool_call_in_mode("run", json!({"code": "return 1"}), ServerMode::Desktop).await?;
+        let hook = hook_for(&call);
+        let identity = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?;
+        let ownership = call.state.sessions.ownership();
+        ownership
+            .claim_page(identity.ownership_key.clone(), PageId(11))
+            .await;
+        ownership
+            .claim_page(crate::ids::ConvoId::new("someone-else"), PageId(12))
+            .await;
+        assert!(hook.before_page_close(11).await.is_ok());
+        let refused = hook.before_page_close(12).await;
+        assert!(
+            refused
+                .as_ref()
+                .err()
+                .is_some_and(|text| text.contains("another agent task")),
+            "{refused:?}"
         );
         Ok(())
     }

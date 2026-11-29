@@ -152,6 +152,8 @@ Rules on this computer (neo-local):
 - Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
 - For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
 - Leave the user's tabs as they are.
+- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.
+- When you need the user on a page (request_human_help), write numbered steps in the user's language: translate the page's text, say exactly what to click or type and how to submit. Repeat them in your chat.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
@@ -321,6 +323,8 @@ Rules on this computer (neo-local):
 - Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
 - For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
 - Leave the user's tabs as they are.
+- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.
+- When you need the user on a page (request_human_help), write numbered steps in the user's language: translate the page's text, say exactly what to click or type and how to submit. Repeat them in your chat.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
@@ -479,6 +483,8 @@ Rules on this computer (neo-local):
 - Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
 - For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
 - Leave the user's tabs as they are.
+- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.
+- When you need the user on a page (request_human_help), write numbered steps in the user's language: translate the page's text, say exactly what to click or type and how to submit. Repeat them in your chat.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
@@ -640,6 +646,8 @@ Rules on this computer (neo-local):
 - Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
 - For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
 - Leave the user's tabs as they are.
+- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.
+- When you need the user on a page (request_human_help), write numbered steps in the user's language: translate the page's text, say exactly what to click or type and how to submit. Repeat them in your chat.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
@@ -806,6 +814,7 @@ Rules on this computer (neo-local):
 - Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
 - For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.
 - Leave the user's tabs as they are.
+- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.
 
 If you are blocked by something only a person can do (a sign-in, a one-time code,
 a captcha, an account choice, or an approval you should not make), stop and tell
@@ -970,6 +979,7 @@ Rules on this computer (neo-local):
 - Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
 - For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.
 - Leave the user's tabs as they are.
+- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.
 
 If you are blocked by something only a person can do (a sign-in, a one-time code,
 a captcha, an account choice, or an approval you should not make), stop and tell
@@ -1123,6 +1133,7 @@ Rules on this computer (neo-local):
 - Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
 - For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.
 - Leave the user's tabs as they are.
+- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.
 
 If you are blocked by something only a person can do (a sign-in, a one-time code,
 a captcha, an account choice, or an approval you should not make), stop and tell
@@ -1279,6 +1290,7 @@ Rules on this computer (neo-local):
 - Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
 - For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.
 - Leave the user's tabs as they are.
+- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.
 
 If you are blocked by something only a person can do (a sign-in, a one-time code,
 a captcha, an account choice, or an approval you should not make), stop and tell
@@ -2559,6 +2571,8 @@ Rules on this computer (neo-local):
 - Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.
 - For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.
 - Leave the user's tabs as they are.
+- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.
+- When you need the user on a page (request_human_help), write numbered steps in the user's language: translate the page's text, say exactly what to click or type and how to submit. Repeat them in your chat.
 
 Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.

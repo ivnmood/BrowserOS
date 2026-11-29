@@ -187,6 +187,8 @@ const NEO_LOCAL_HELP_RULE: &str = "- For a CAPTCHA, a login or an MFA step, call
 const NEO_LOCAL_CHAT_RULE: &str =
     "- For a CAPTCHA, a login or an MFA step, stop and tell the user in your chat what you need.";
 const NEO_LOCAL_TABS_RULE: &str = "- Leave the user's tabs as they are.";
+const NEO_LOCAL_HELP_STEPS_RULE: &str = "- When you need the user on a page (request_human_help), write numbered steps in the user's language: translate the page's text, say exactly what to click or type and how to submit. Repeat them in your chat.";
+const NEO_LOCAL_CLOSE_RULE: &str = "- Close only your own tabs and groups. Pass userRequested=true only when the user asked you to close theirs.";
 
 fn neo_local_rules(human_help: HumanHelp, profile_targeting: bool) -> String {
     let mut lines = vec![NEO_LOCAL_RULES_HEADING];
@@ -202,7 +204,12 @@ fn neo_local_rules(human_help: HumanHelp, profile_targeting: bool) -> String {
             HumanHelp::Off => NEO_LOCAL_CHAT_RULE,
         },
         NEO_LOCAL_TABS_RULE,
+        NEO_LOCAL_CLOSE_RULE,
     ]);
+    // neo-local: request_human_help exists only while human help is on.
+    if human_help == HumanHelp::On {
+        lines.push(NEO_LOCAL_HELP_STEPS_RULE);
+    }
     lines.join("\n")
 }
 
@@ -388,6 +395,8 @@ mod tests {
         );
         assert!(desktop.contains("it does not select it."));
         assert!(desktop.contains("- Leave the user's tabs as they are."));
+        assert!(desktop.contains("- Close only your own tabs and groups."));
+        assert!(desktop.contains("write numbered steps in the user's language"));
         assert!(!text(ServerMode::Hosted).contains("neo-local"));
         // A tool the server does not offer is not named.
         let quiet = mcp_instructions(

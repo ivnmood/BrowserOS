@@ -1428,13 +1428,31 @@ impl BrowserView {
                 return Err(cdp_policy::unsupported("Browser.createTab"));
             }
             opts.window_id = opts.window_id.or(self.unbound_default_window);
+            // neo-local: `new_page_info` closes its own tab on error; the two steps after it
+            // close it here, so no error before the load leaves the tab behind.
             let (creation, fresh) = self.session.pages.new_page_info(opts).await?;
-            let original = creation.original.clone();
-            self.retain_created_page(creation)?;
-            // An unbound view resolves pages by ID, which would follow a reconciliation or a
-            // reconnect onto another target. Load through the creation's own incarnation.
-            let creating_view = self.with_expected_created_page(&original)?;
-            let access = Arc::new(PageAccess::new(creating_view, original));
+            let mut guard = self
+                .session
+                .pages
+                .created_tab_guard(creation.original.tab_id.0);
+            let prepared = (|| {
+                let original = creation.original.clone();
+                self.retain_created_page(creation)?;
+                // An unbound view resolves pages by ID, which would follow a reconciliation or a
+                // reconnect onto another target. Load through the creation's own incarnation.
+                let creating_view = self.with_expected_created_page(&original)?;
+                Ok::<_, CoreError>(Arc::new(PageAccess::new(creating_view, original)))
+            })();
+            let access = match prepared {
+                Ok(access) => {
+                    guard.disarm();
+                    access
+                }
+                Err(err) => {
+                    guard.close_if_armed().await;
+                    return Err(err);
+                }
+            };
             return self.load_opened(fresh, access, url).await;
         };
         scope.context()?;
@@ -1468,6 +1486,34 @@ impl BrowserView {
                 None,
             )
             .await?;
+        // neo-local: once createTab answered, every error before the load closes the tab. The
+        // fallible part runs in `open_scoped_created`; the close happens here, once.
+        let mut tab_guard = created["tab"]["tabId"]
+            .as_i64()
+            .map(|tab_id| self.session.pages.created_tab_guard(tab_id));
+        match self.open_scoped_created(created, &opts).await {
+            Ok((settled, access)) => {
+                if let Some(guard) = tab_guard.as_mut() {
+                    guard.disarm();
+                }
+                self.load_opened(settled, access, url).await
+            }
+            Err(err) => {
+                if let Some(guard) = tab_guard.as_mut() {
+                    guard.close_if_armed().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// The part of a scoped [`Self::open_page`] that runs between `Browser.createTab` and the
+    /// load: adoption, grouping and the settling readback. The caller closes the tab on `Err`.
+    async fn open_scoped_created(
+        &self,
+        created: Value,
+        opts: &NewPageOptions,
+    ) -> Result<(PageInfo, Arc<PageAccess>), CoreError> {
         let guard = self
             .epoch_guard()?
             .ok_or_else(|| CoreError::Message("missing bound page epoch".into()))?;
@@ -1479,15 +1525,13 @@ impl BrowserView {
         self.retain_created_page(creation.clone())?;
         // Seed the capability from the native create reply BEFORE its first refresh. Asking
         // page_access(PageId) here would adopt a replacement reconciled during that await.
-        let created_target = creation.original.target_id.clone();
         let creating_view = self.with_expected_created_page(&creation.original)?;
         let access = PageAccess::new(creating_view.clone(), creation.original);
         // neo-local: grouping races with parallel opens into the same group (the group's
         // member set changes between admission reads) and fails with group_out_of_scope.
-        // Retry it, and if the tab still cannot be grouped or read, close it instead of
-        // leaving an about:blank tab behind.
+        // Retry it; if the tab still cannot be grouped or read, the caller closes it.
         let grouped: Result<PageInfo, CoreError> = async {
-            if let Some(group) = opts.tab_group_id {
+            if let Some(group) = opts.tab_group_id.clone() {
                 let mut attempt = 0u64;
                 loop {
                     let fresh = access.fresh().await?;
@@ -1512,20 +1556,8 @@ impl BrowserView {
             access.fresh().await
         }
         .await;
-        let settled = match grouped {
-            Ok(page) => page,
-            Err(err) => {
-                let _ = creating_view
-                    .cdp(
-                        "Browser.closeTab",
-                        json!({"targetId":created_target.as_str()}),
-                        None,
-                    )
-                    .await;
-                return Err(err);
-            }
-        };
-        self.load_opened(settled, Arc::new(access), url).await
+        let settled = grouped?;
+        Ok((settled, Arc::new(access)))
     }
 
     /// Loads `url` into a tab just opened on about:blank, reporting how the load went.

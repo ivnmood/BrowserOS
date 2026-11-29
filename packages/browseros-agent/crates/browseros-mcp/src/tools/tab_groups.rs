@@ -22,10 +22,14 @@ that group's tabs read as yours again."
 /// exactly this span.
 pub const RESUME_GUIDANCE: &str = resume_guidance!();
 
+// neo-local: the description states the close/update ownership rule the host enforces.
 const DESCRIPTION: &str = concat!(
     "\
 Manage tab groups: list groups, group pages, update a group (title/color/collapsed), \
 ungroup pages, or close a group. Page ids come from the tabs tool. \
+Update, ungroup and close work only on your own task's groups; the server \
+refuses a group that belongs to another agent task or to the user. Pass \
+userRequested=true only when the user explicitly asked you to change or close their group. \
 Passing an existing groupId with action=\"create\" moves those pages into that \
 group, nothing more.",
     resume_guidance!()
@@ -72,6 +76,11 @@ struct TabGroupsArgs {
     color: Option<TabGroupColor>,
     /// Collapse/expand the group for "update".
     collapsed: Option<bool>,
+    // neo-local: enforced by the host before the call reaches this handler.
+    /// Set to true only when the user explicitly asked you to change or close a group that is not yours.
+    #[serde(default, rename = "userRequested")]
+    #[allow(dead_code)]
+    user_requested: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -300,4 +309,23 @@ fn format_group(group: &TabGroupWithPages) -> String {
         },
         group.color
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DESCRIPTION, TabGroupsAction, TabGroupsArgs};
+    use serde_json::json;
+
+    // neo-local: the host reads `userRequested`, so the schema must accept and describe it.
+    #[test]
+    fn tab_groups_schema_accepts_user_requested() -> anyhow::Result<()> {
+        let schema = serde_json::to_value(super::definition().input_schema)?;
+        assert!(schema["properties"]["userRequested"].is_object());
+        let args: TabGroupsArgs = serde_json::from_value(
+            json!({"action": "close", "groupId": "g", "userRequested": true}),
+        )?;
+        assert!(matches!(args.action, TabGroupsAction::Close));
+        assert!(DESCRIPTION.contains("userRequested=true"));
+        Ok(())
+    }
 }

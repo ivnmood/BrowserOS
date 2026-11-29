@@ -33,6 +33,7 @@ pub const GROUP_RECOVERY_GUIDANCE: &str = group_recovery_guidance!();
 /// in step with the doc comment on `TabsArgs::group_id`, which schemars turns into the text.
 pub const OWN_GROUP_FALLBACK: &str = "; omit it to use your own group.";
 
+// neo-local: the description states the close/update ownership rule the host enforces.
 const DESCRIPTION: &str = concat!(
     "\
 Manage browser tabs: list open pages (with their page ids), show the active page, \
@@ -41,7 +42,10 @@ A new page is handed back once it has stopped changing, not merely once it has \
 loaded, so do not pause afterwards to let it catch up. \
 If its url cannot load, is a file download or answers with an HTTP error, the page \
 still opens and the reply says so; navigate it elsewhere or close it. \
-Use the returned page id with snapshot/act/navigate.",
+Use the returned page id with snapshot/act/navigate. \
+Closing works only on your own pages and on blank tabs in a group of \
+yours; the server refuses another agent task's or the user's page. Pass userRequested=true \
+only when the user explicitly asked you to close their tab.",
     group_recovery_guidance!()
 );
 const PROFILE_NOTE: &str = "\
@@ -81,6 +85,11 @@ struct TabsArgs {
     /// to keep continuing work in the same group; omit it to use your own group.
     #[serde(default, rename = "groupId")]
     group_id: Option<String>,
+    // neo-local: enforced by the host before the call reaches this handler.
+    /// Set to true only when the user explicitly asked you to close a page that is not yours.
+    #[serde(default, rename = "userRequested")]
+    #[allow(dead_code)]
+    user_requested: Option<bool>,
 }
 
 pub fn definition() -> crate::framework::ToolDef {
@@ -262,6 +271,18 @@ mod tests {
         assert!(DESCRIPTION.contains("list before you open"));
         assert!(DESCRIPTION.contains("<yourName>/<task>"));
         assert!(DESCRIPTION.contains("read as another"));
+    }
+
+    // neo-local: the host reads `userRequested`, so the schema must accept and describe it.
+    #[test]
+    fn the_schema_accepts_user_requested() -> anyhow::Result<()> {
+        let schema = serde_json::to_value(super::definition().input_schema)?;
+        assert!(schema["properties"]["userRequested"].is_object());
+        let args: TabsArgs =
+            serde_json::from_value(json!({"action": "close", "page": 3, "userRequested": true}))?;
+        assert!(matches!(args.action, TabsAction::Close));
+        assert!(DESCRIPTION.contains("userRequested=true"));
+        Ok(())
     }
 
     /// Hosts remove the exported spans by exact match, so each must still be in the text it

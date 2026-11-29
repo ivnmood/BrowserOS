@@ -231,6 +231,12 @@ pub trait InnerCallHook: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// neo-local: called before a script closes `page` (`pages.close`, `page.close()`).
+    /// `Err(reason)` refuses it and the reason is thrown to the script.
+    fn before_page_close<'a>(&'a self, _page: u32) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// neo-local: called right before a script creates a page (`browser.open`, `pages.newPage`).
     /// `Err(reason)` refuses it and the reason is thrown to the script.
     fn before_page_create<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
