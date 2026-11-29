@@ -11,6 +11,10 @@ upstream release tag:
 - **Pages always land in a group.** Adding a new page to the agent's group could time out or
   race other opens, and the page stayed ungrouped. It is retried, and if the group still
   refuses it, the page gets a new group with the task title.
+- **One group per task across restarts.** A session that continues a finished one takes over
+  its tab group, but that hand-over lives in memory, so after a server restart the continuing
+  agent got a second group. A page with no group now first rejoins an open group the task line
+  owns in the same window (the correlation is saved on disk).
 - **Skill flows on the free plan.** Saved skills compile into ultrafast flows that run on this
   computer; `sync_ultrafast_with_plan()` turns them on without a plan. `pursue` ("save your
   tokens") calls BrowserOS's licensed cloud service and still needs the paid plan. Two

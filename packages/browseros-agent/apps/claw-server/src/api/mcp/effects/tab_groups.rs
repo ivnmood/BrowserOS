@@ -453,6 +453,7 @@ async fn ensure_captured_tab_group(
         saved = None;
     }
     page = current;
+    let mut refused_group: Option<String> = None;
     if let Some(group) = saved
         && let Some(group_id) = group.group_ref
     {
@@ -488,8 +489,7 @@ async fn ensure_captured_tab_group(
         else {
             return;
         };
-        if group_exists_unlocked(browser, &group_id, call.output_files.clone()).await
-            == Some(false)
+        if group_exists_unlocked(browser, &group_id, call.output_files.clone()).await == Some(false)
         {
             ownership
                 .detach_captured_group(&identity.ownership_key, &key, &group_id)
@@ -505,6 +505,7 @@ async fn ensure_captured_tab_group(
             }
             _ => return,
         }
+        refused_group = Some(group_id);
     }
     // A page may already be in an explicitly requested group. Reuse its actual
     // destination without claiming other tabs or granting lifecycle ownership.
@@ -517,6 +518,18 @@ async fn ensure_captured_tab_group(
             .owns_group(&call.session_id, &group_id)
             .await;
         (group_id, borrowed)
+    } else if let Some(group_id) = rejoin_task_group(
+        call,
+        browser,
+        tab_groups,
+        cancel,
+        window_id,
+        created.page_id,
+        refused_group.as_deref(),
+    )
+    .await
+    {
+        (group_id, false)
     } else {
         let result = dispatch_tab_groups_retrying(
             tab_groups,
@@ -1033,6 +1046,55 @@ async fn dispatch_tab_groups(
         Ok(result) => Err(first_text(&result)),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// neo-local: a group this task line already owns, still open in `window_id`, with the page
+/// added to it. The in-memory hand-over between a finished session and the one continuing it
+/// is lost when the server restarts; the persisted group correlation is not, so a continuing
+/// agent keeps its group instead of starting a second one with the same name.
+async fn rejoin_task_group(
+    call: &ToolCall,
+    browser: &BrowserView,
+    tab_groups: &ToolDef,
+    cancel: &CancellationToken,
+    window_id: WindowId,
+    page_id: u32,
+    skip: Option<&str>,
+) -> Option<String> {
+    let reply = browser
+        .cdp("Browser.getTabGroups", json!({}), None)
+        .await
+        .ok()?;
+    let groups = reply.get("groups")?.as_array()?;
+    for group in groups {
+        if group.get("windowId").and_then(Value::as_i64) != Some(window_id.0) {
+            continue;
+        }
+        let Some(group_id) = group.get("groupId").and_then(Value::as_str) else {
+            continue;
+        };
+        if Some(group_id) == skip
+            || !call
+                .state
+                .targets
+                .owns_group(&call.session_id, group_id)
+                .await
+        {
+            continue;
+        }
+        let added = dispatch_tab_groups(
+            tab_groups,
+            browser,
+            cancel.child_token(),
+            call.output_files.clone(),
+            json!({"action":"create", "groupId":group_id, "pages":[page_id]}),
+        )
+        .await;
+        if added.is_ok() {
+            return Some(group_id.to_string());
+        }
+    }
+    None
 }
 
 /// neo-local: [`dispatch_tab_groups`] with a few retries, for placing a page an agent just
