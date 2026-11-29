@@ -418,11 +418,9 @@ impl AppState {
     pub async fn sync_ultrafast_with_plan(&self) -> bool {
         let hosted = self.config.mode.is_hosted();
         let plan = self.billing.plan().await;
-        let on = !hosted
-            && plan
-                .features
-                .iter()
-                .any(|enabled| enabled == ULTRAFAST_FEATURE);
+        // neo-local: compiled skill flows run on this computer, so they stay on without a paid
+        // plan. Cloud features (pursue) still check the plan where they are called.
+        let on = !hosted;
         let changed = self.ultrafast.set(on);
         // Outside the change check: a switch pinned on at startup never reports a change, and the
         // guide only re-installs when its own state moves.
