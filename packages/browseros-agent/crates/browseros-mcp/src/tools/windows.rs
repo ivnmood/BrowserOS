@@ -58,6 +58,19 @@ fn handler<'a>(
                 )
             }
             WindowsAction::Create => {
+                // neo-local: agents kept opening extra windows next to the user's open one.
+                // A profile that already has a normal window gets no new one; the agent's
+                // tabs go into that window, in its own group.
+                let existing = ctx.browser.list_windows().await?;
+                if let Some(open) = existing.iter().find(|window| {
+                    window.is_visible
+                        && format!("{}", window.window_type).eq_ignore_ascii_case("normal")
+                }) {
+                    return Ok(Some(error_result(&format!(
+                        "windows create refused: window {} is already open in this profile. Open your page with tabs action=\"new\"; it lands in that window, in your own tab group. For the Personal profile run browser_target action=\"set\" name=\"Personal\" first.",
+                        open.window_id
+                    ))));
+                }
                 let window = ctx.browser.create_window().await?;
                 text_result(
                     format!(
