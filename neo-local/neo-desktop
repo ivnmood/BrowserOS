@@ -1,0 +1,43 @@
+#!/bin/bash
+# Start BrowserOS neo in the person's desktop session.
+#
+# A window opened by a process that was exec'd straight from a shell has no
+# startup notification: GNOME has nothing that ties it to the BrowserOS app, so
+# it opens behind the active window (the "browser under Orca" bug) and can be
+# grouped with the launching app. Launching through the desktop entry with
+# gtk-launch gives GNOME the app id, icon and activation token; the entry sets
+# NEO_DESKTOP=1 and calls this script again to exec the browser itself.
+set -u
+
+BROWSER=/usr/lib/browserclaw/browserclaw
+ARGS=(--password-store=basic --no-first-run --load-extension=/home/van/opt/icp-extension)
+PROFILE=${NEO_PROFILE_DIR:-$HOME/.config/browser-claw}
+
+# The profile singleton is a symlink to host-<pid>. After a reboot it can name
+# a live unrelated pid, so the command line has to confirm it is the browser.
+running_browser() {
+  local singleton pid
+  singleton=$(readlink "$PROFILE/SingletonLock" 2>/dev/null) || return 1
+  pid=${singleton##*-}
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  grep -qa browserclaw "/proc/${pid}/cmdline" 2>/dev/null
+}
+
+# An existing browser forwards the arguments and exits; there is no new window,
+# so it does not need the desktop entry.
+if running_browser; then
+  exec "$BROWSER" "${ARGS[@]}" "$@"
+fi
+
+# GNOME launched this script from the desktop entry (icon click, autostart, or
+# a gtk-launch from an agent): start the browser as that app.
+if [ "${NEO_DESKTOP:-}" = 1 ]; then
+  exec "$BROWSER" "${ARGS[@]}" "$@"
+fi
+
+if command -v gtk-launch >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+  exec gtk-launch -- browserclaw "$@"
+fi
+
+echo "neo-desktop: no graphical session or gtk-launch; start BrowserOS from the desktop" >&2
+exit 1

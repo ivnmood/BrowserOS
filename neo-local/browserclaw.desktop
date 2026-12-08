@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=BrowserOS neo
+GenericName=Web Browser
+Comment=Browse the World Wide Web
+Exec=/usr/bin/env NEO_DESKTOP=1 /home/van/.local/bin/neo-desktop %U
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;
+Icon=browserclaw
+StartupNotify=true
+StartupWMClass=chromium-browser
+MimeType=x-scheme-handler/unknown;x-scheme-handler/about;text/html;text/xml;application/xhtml+xml;application/xml;application/vnd.mozilla.xul+xml;application/rss+xml;application/rdf+xml;image/gif;image/jpeg;image/png;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/ftp;x-scheme-handler/chrome;video/webm;application/x-xpinstall;

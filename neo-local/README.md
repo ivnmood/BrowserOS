@@ -15,6 +15,29 @@ upstream release tag:
   its tab group, but that hand-over lives in memory, so after a server restart the continuing
   agent got a second group. A page with no group now first rejoins an open group the task line
   owns in the same window (the correlation is saved on disk).
+- **One group per agent product per window.** A stateless MCP client loses its
+  `session` handle between calls, so every call used to mint a new task and a new
+  tab group: one OpenCode agent left a dozen groups for one browsing run. A new
+  session now joins the open group with its product prefix in the same window,
+  folds duplicate groups into it (tabs are moved, never closed), and shares its
+  lifecycle so no task closes the others' tabs. Discovery and creation are
+  serialized per window and prefix.
+- **Cleanup never touches the group the person is viewing.** Collapsing a group
+  hides its tabs and makes Chrome activate a neighbour; with several tabs on the
+  same site that reads as the page jumping to the top. Retention now leaves the
+  active tab's group alone until the person leaves it.
+- **One browser.** The separate headless instance (`neo-headless`, Xvfb `:98`,
+  openbox) is removed. Agents and the person share the visible browser, so there
+  is one window session and no mode switch to overwrite it.
+- **Browsers start as a desktop app.** A browser exec'd straight from an agent
+  shell has no startup notification: GNOME does not tie its window to the
+  BrowserOS app, so it opens behind the active window and can be grouped with the
+  launching app. `neo-desktop` launches through `browserclaw.desktop` with
+  `gtk-launch`; the entry sets `NEO_DESKTOP=1` and calls the script again. GNOME
+  then gets the app id, icon and activation token. When a browser is already
+  running, the call only forwards the URL to it. The installed entries are in
+  `neo-local/browserclaw.desktop` and `neo-local/neo-desktop.autostart.desktop`
+  (`~/.local/share/applications` and `~/.config/autostart`).
 - **No extra windows.** `windows action="create"` is refused while the profile already has a
   visible normal window; the agent is told to open its page with `tabs action="new"`.
 - **Skill flows on the free plan.** Saved skills compile into ultrafast flows that run on this

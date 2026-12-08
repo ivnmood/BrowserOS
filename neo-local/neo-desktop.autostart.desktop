@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BrowserOS neo
+Exec=/usr/bin/env NEO_DESKTOP=1 /home/van/.local/bin/neo-desktop
+Icon=browserclaw
+StartupNotify=true
+StartupWMClass=chromium-browser
+X-GNOME-Autostart-enabled=true
