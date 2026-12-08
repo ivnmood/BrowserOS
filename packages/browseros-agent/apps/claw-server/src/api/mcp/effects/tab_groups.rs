@@ -1,7 +1,7 @@
 use crate::{
     api::mcp::{
         dispatch::{CreatedPageCapture, ToolCall, ToolEffect, ToolEffectContext, result_page_id},
-        naming::{desired_group_title, is_session_group_candidate},
+        naming::{desired_group_title, is_session_group_candidate, session_client_prefix},
         timeouts::TAB_GROUP_OPERATION,
     },
     ids::ConvoId,
@@ -53,78 +53,33 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         } else {
             None
         };
-        // Computed before the group work is spawned, because that work creates this
-        // session's own group and the listing would then report it as a candidate
-        // the agent should consider reusing.
-        let notice = own_group_candidates_notice(&context).await;
         // Detach browser-group synchronization so cosmetic/durable grouping cannot
         // delay the tool response. Failed creation capture skips all group writes;
         // existing-page calls can still synchronize their already captured view.
         if !context.call.flags.new_page || created.is_some() {
             drop(spawn_tab_group_work(context.call.clone(), created));
         }
-        Ok(notice.map(|notice| append_notice(context.result, notice)))
+        Ok(None)
     })
 }
 
-/// Names the open groups already titled for this client, on the one call that is
-/// about to start another one.
-///
-/// The instructions and the tool descriptions both tell an agent to reuse its
-/// group, and a live client skipped them anyway and opened a duplicate for a task
-/// it already had a group for. Those texts are read before the work starts and
-/// ask the agent to carry an id across the interruption that just made it forget;
-/// this arrives in the result of the call that makes the mistake, with the ids in
-/// hand, so recovering needs no memory of the earlier session at all.
-///
-/// Only a note. Nothing is refused and nothing is reassigned: the agent asked for
-/// a new page and gets one, in a new group, exactly as before.
-async fn own_group_candidates_notice(context: &ToolEffectContext<'_>) -> Option<String> {
-    if !context.call.flags.new_page {
-        return None;
-    }
-    // A session that already has a group is mid-task, not reconnecting, and one
-    // that named a group is already doing the thing this note would ask for.
-    if context.call.default_tab_group_id.is_some() {
-        return None;
-    }
-    if context
-        .call
-        .raw_args
-        .get("groupId")
-        .and_then(Value::as_str)
-        .is_some_and(|group| !group.trim().is_empty())
-    {
-        return None;
-    }
-    let identity = context.call.identity.as_ref()?;
-    let browser = context.call.view.as_ref()?;
-    let candidates = open_groups(browser, context.call.output_files.clone())
-        .await?
-        .into_iter()
-        .filter(|(_, title)| is_session_group_candidate(&identity.session, title))
-        .map(|(group_id, title)| format!("{title} (id {group_id})"))
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "note: a new tab group is being started for this session. These open groups have a matching client prefix and may be \
-         earlier tasks: {}. If you are \
-         continuing one of them, pass its id as groupId on tabs action=\"new\" and your pages go \
-         there instead. Existing tabs keep their actual ownership; a known group also recovers its task binding.",
-        candidates.join("; ")
-    ))
+/// One open native group, as the tab-groups listing reports it.
+#[derive(Debug, Clone)]
+struct OpenGroup {
+    group_id: String,
+    title: String,
+    window_id: Option<i64>,
+    page_ids: Vec<u32>,
 }
 
-/// Every open group as `(id, title)`, or `None` when the listing cannot be read.
+/// Every open group, or `None` when the listing cannot be read.
 ///
 /// Silent on failure on purpose: a note that names no groups, or invents the
 /// absence of them, is worse than no note.
 async fn open_groups(
     browser: &BrowserView,
     output_files: OutputFileAccess,
-) -> Option<Vec<(String, String)>> {
+) -> Option<Vec<OpenGroup>> {
     let result = dispatch_tab_groups(
         cached_tab_groups_tool(),
         browser,
@@ -142,25 +97,126 @@ async fn open_groups(
             .as_array()?
             .iter()
             .filter_map(|group| {
-                Some((
-                    group.get("groupId").and_then(Value::as_str)?.to_string(),
-                    group
+                Some(OpenGroup {
+                    group_id: group.get("groupId").and_then(Value::as_str)?.to_string(),
+                    title: group
                         .get("title")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string(),
-                ))
+                    window_id: group.get("windowId").and_then(Value::as_i64),
+                    page_ids: group
+                        .get("pageIds")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .filter_map(|page| u32::try_from(page).ok())
+                        .collect(),
+                })
             })
             .collect(),
     )
 }
 
-/// Adds the note as an extra text block, leaving the original content untouched so
-/// a caller parsing the first block is unaffected.
-fn append_notice(result: &ToolResult, notice: String) -> ToolResult {
-    let mut annotated = result.clone();
-    annotated.content.push(ContentBlock::text(notice));
-    annotated
+/// Serializes joining or creating the shared group for one agent product in
+/// one window. The returned guard must be held across both the discovery and
+/// the creation, or two sessions that start together both see no group and
+/// both create one.
+async fn lock_agent_group(
+    ownership: &Arc<PageOwnership>,
+    window_id: WindowId,
+    session: &Session,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let key = format!("{}|{}", window_id.0, session_client_prefix(session));
+    let lock = ownership.agent_group_operation_lock(&key).await;
+    lock.lock_owned().await
+}
+
+/// The window a page actually lives in, for scoping group discovery.
+async fn page_window(call: &ToolCall, page_id: u32) -> Option<WindowId> {
+    call.browser_session
+        .as_ref()?
+        .pages
+        .get_info(PageId(page_id))
+        .await
+        .and_then(|page| page.window_id)
+}
+
+/// Joins the group this agent product already works in in `window_id`, after
+/// folding the duplicate groups open in that window into it.
+///
+/// The caller must hold the agent-group lock for this window and prefix. The
+/// MCP session handle would be the natural identity, but stateless clients
+/// drop it; the open native group is durable, lives in the browser across
+/// restarts, and already carries the product prefix. Returns the group id and
+/// its current title once `page_id` is in it.
+async fn join_agent_group_locked(
+    call: &ToolCall,
+    tab_groups: &ToolDef,
+    browser: &BrowserView,
+    cancel: &CancellationToken,
+    window_id: WindowId,
+    page_id: u32,
+) -> Option<(String, String)> {
+    let identity = call.identity.as_ref()?;
+    let groups = open_groups(browser, call.output_files.clone()).await?;
+    let matching = groups
+        .into_iter()
+        .filter(|group| {
+            group.window_id == Some(window_id.0)
+                && is_session_group_candidate(&identity.session, &group.title)
+        })
+        .collect::<Vec<_>>();
+    let canonical = matching.first()?.clone();
+    // Moving tabs keeps them alive; a group that loses its last tab is removed
+    // by Chromium itself. A session still pointing at a folded group recovers
+    // through this same adoption path on its next call.
+    for duplicate in matching.iter().skip(1) {
+        if duplicate.page_ids.is_empty() {
+            continue;
+        }
+        if let Err(error) = dispatch_tab_groups(
+            tab_groups,
+            browser,
+            cancel.child_token(),
+            call.output_files.clone(),
+            json!({
+                "action": "create",
+                "groupId": canonical.group_id,
+                "pages": duplicate.page_ids,
+            }),
+        )
+        .await
+        {
+            warn!(
+                duplicate = %duplicate.group_id,
+                canonical = %canonical.group_id,
+                %error,
+                "folding a duplicate agent tab group failed"
+            );
+        }
+    }
+    match dispatch_tab_groups(
+        tab_groups,
+        browser,
+        cancel.child_token(),
+        call.output_files.clone(),
+        json!({
+            "action": "create",
+            "groupId": canonical.group_id,
+            "pages": [page_id],
+        }),
+    )
+    .await
+    {
+        Ok(_) => Some((canonical.group_id, canonical.title)),
+        Err(error) => {
+            warn!(group = %canonical.group_id, %error, "joining the shared agent tab group failed");
+            None
+        }
+    }
 }
 
 /// Actual creation destination recorded before the asynchronous grouping handoff.
@@ -531,24 +587,44 @@ async fn ensure_captured_tab_group(
     {
         (group_id, false)
     } else {
-        let result = dispatch_tab_groups_retrying(
+        // neo-local: one group per agent product per window. The lock spans
+        // discovery and creation; otherwise two sessions starting together
+        // both find nothing and both create a group.
+        let _group_guard = lock_agent_group(ownership, window_id, &identity.session).await;
+        if let Some((group_id, _title)) = join_agent_group_locked(
+            call,
             tab_groups,
             browser,
             cancel,
-            &call.output_files,
-            json!({"action":"create", "pages":[created.page_id], "title":title}),
+            window_id,
+            created.page_id,
         )
-        .await;
-        let group_id = match result {
-            Ok(result) => result_group_id(&result),
-            Err(error) => {
-                warn!(%error, "captured tab group create failed");
-                return;
-            }
-        };
-        let Some(group_id) = group_id else { return };
-        (group_id, false)
+        .await
+        {
+            (group_id, true)
+        } else {
+            let result = dispatch_tab_groups_retrying(
+                tab_groups,
+                browser,
+                cancel,
+                &call.output_files,
+                json!({"action":"create", "pages":[created.page_id], "title":title}),
+            )
+            .await;
+            let group_id = match result {
+                Ok(result) => result_group_id(&result),
+                Err(error) => {
+                    warn!(%error, "captured tab group create failed");
+                    return;
+                }
+            };
+            let Some(group_id) = group_id else { return };
+            (group_id, false)
+        }
     };
+    // A group another task already shares stays shared even when this task
+    // line rejoins it: no single task may close it and take the others' tabs.
+    let borrowed = borrowed || ownership.group_is_shared(&group_id).await;
     ownership
         .remember_scoped_group(
             &identity.ownership_key,
@@ -563,6 +639,10 @@ async fn ensure_captured_tab_group(
             },
         )
         .await;
+    if borrowed {
+        // Shared with other tasks: none of them may close it at retention.
+        ownership.share_group(&group_id).await;
+    }
     if !borrowed {
         if let Err(error) = call
             .state
@@ -652,6 +732,39 @@ async fn group_pages_if_open(
     )
 }
 
+/// Adds one page to the group already recorded for a conversation, and forgets
+/// that record only when the listing proves the group is gone.
+async fn add_page_to_recorded_group(
+    call: &ToolCall,
+    tab_groups: &ToolDef,
+    browser: &BrowserView,
+    ownership: &Arc<PageOwnership>,
+    cancel: &CancellationToken,
+    key: &ConvoId,
+    group_id: String,
+    page_id: u32,
+) {
+    let output_files = call.output_files.clone();
+    if let Err(reason) = dispatch_tab_groups(
+        tab_groups,
+        browser,
+        cancel.child_token(),
+        output_files.clone(),
+        json!({ "action": "create", "groupId": group_id, "pages": [page_id] }),
+    )
+    .await
+    {
+        if group_exists_unlocked(browser, &group_id, output_files).await == Some(false) {
+            ownership.forget_group_by_ref(key, &group_id).await;
+        }
+        warn!(
+            dispatch_id = %call.dispatch_id,
+            error = %reason,
+            "tab group add failed"
+        );
+    }
+}
+
 async fn ensure_agent_tab_group_unlocked(
     call: &ToolCall,
     tab_groups: &ToolDef,
@@ -664,27 +777,66 @@ async fn ensure_agent_tab_group_unlocked(
         return;
     };
     if let Some(group_id) = ownership.tab_group_ref(&identity.ownership_key).await {
-        let output_files = call.output_files.clone();
-        if let Err(reason) = dispatch_tab_groups(
+        add_page_to_recorded_group(
+            call,
             tab_groups,
             browser,
-            operation_cancel.child_token(),
-            output_files.clone(),
-            json!({ "action": "create", "groupId": group_id, "pages": [page_id] }),
+            ownership,
+            operation_cancel,
+            &identity.ownership_key,
+            group_id,
+            page_id,
+        )
+        .await;
+        return;
+    }
+
+    // neo-local: one group per agent product per window. Hold the scope lock
+    // across discovery and creation so two sessions starting together cannot
+    // both see no group and both create one.
+    let window_id = page_window(call, page_id).await;
+    let _group_guard = match window_id {
+        Some(window_id) => Some(lock_agent_group(ownership, window_id, &identity.session).await),
+        None => None,
+    };
+    // Re-check under the lock: another session of this product may have
+    // established the shared group while this one waited.
+    if let Some(group_id) = ownership.tab_group_ref(&identity.ownership_key).await {
+        add_page_to_recorded_group(
+            call,
+            tab_groups,
+            browser,
+            ownership,
+            operation_cancel,
+            &identity.ownership_key,
+            group_id,
+            page_id,
+        )
+        .await;
+        return;
+    }
+    if let Some(window_id) = window_id
+        && let Some((group_id, title)) = join_agent_group_locked(
+            call,
+            tab_groups,
+            browser,
+            operation_cancel,
+            window_id,
+            page_id,
         )
         .await
-        {
-            if group_exists_unlocked(browser, &group_id, output_files).await == Some(false) {
-                ownership
-                    .forget_group_by_ref(&identity.ownership_key, &group_id)
-                    .await;
-            }
-            warn!(
-                dispatch_id = %call.dispatch_id,
-                error = %reason,
-                "tab group add failed"
-            );
-        }
+    {
+        // Borrowed: the group is shared by several tasks, so none of them may
+        // close it at retention and take the others' tabs with it.
+        ownership
+            .update_group(&identity.ownership_key, |group| {
+                group.group_ref = Some(group_id.clone());
+                group.borrowed = true;
+                group.window_id = Some(window_id);
+                group.title = TitleSync::Synced(title);
+            })
+            .await;
+        ownership.share_group(&group_id).await;
         return;
     }
 
@@ -730,14 +882,6 @@ async fn ensure_agent_tab_group_unlocked(
             creation_title.clone(),
         )
         .await;
-    let window_id = match call.browser_session.as_ref() {
-        Some(session) => session
-            .pages
-            .get_info(PageId(page_id))
-            .await
-            .and_then(|page| page.window_id),
-        None => None,
-    };
     ownership
         .update_group(&identity.ownership_key, |group| group.window_id = window_id)
         .await;
@@ -801,6 +945,49 @@ pub async fn close_agent_tab_group(
     retained_groups(browser, ownership, key, true).await
 }
 
+/// Closes this conversation's pages that sit in a shared group, leaving every
+/// other task's tabs (and the group itself) open.
+async fn close_owned_pages_in_group(
+    browser: Option<&Arc<BrowserSession>>,
+    ownership: &Arc<PageOwnership>,
+    key: &ConvoId,
+    group_id: &str,
+) {
+    let Some(browser) = browser else {
+        return;
+    };
+    let view = BrowserView::unbound(browser.clone(), None);
+    for page_id in ownership.owned_pages(key).await {
+        let page_number = page_id.0;
+        let Ok(page) = view.page(page_id.clone()).await else {
+            continue;
+        };
+        if page.group_id.as_deref() != Some(group_id) {
+            continue;
+        }
+        if let Err(error) = view.close_page(page_id).await {
+            warn!(%key, %group_id, page = page_number, %error, "closing a task's tab in a shared group failed");
+        }
+    }
+}
+
+/// The group holding the tab the person is currently looking at, if any.
+///
+/// Lifecycle cleanup must never hide or close that tab: collapsing its group
+/// makes Chrome activate a neighbouring tab, and with several tabs on the same
+/// site that reads as the page jumping to the top for no reason.
+async fn active_group(browser: &BrowserView) -> Option<String> {
+    let listing = browser.cdp("Browser.getTabs", json!({}), None).await.ok()?;
+    listing
+        .get("tabs")?
+        .as_array()?
+        .iter()
+        .find(|tab| tab.get("isActive").and_then(Value::as_bool) == Some(true))
+        .and_then(|tab| tab.get("groupId").and_then(Value::as_str))
+        .filter(|group| !group.is_empty())
+        .map(str::to_string)
+}
+
 async fn retained_groups(
     browser: Option<&Arc<BrowserSession>>,
     ownership: &Arc<PageOwnership>,
@@ -810,6 +997,10 @@ async fn retained_groups(
     let operation_lock = ownership.group_operation_lock(key).await;
     let _guard = operation_lock.lock().await;
     let groups = ownership.groups(key).await;
+    let active_group = match browser {
+        Some(browser) => active_group(&BrowserView::unbound(browser.clone(), None)).await,
+        None => None,
+    };
     let mut complete = true;
     for group in groups {
         let Some(group_id) = group.group_ref else {
@@ -817,8 +1008,23 @@ async fn retained_groups(
         };
         if group.borrowed {
             if close {
+                // The group is shared, so it must stay open for the other tasks
+                // that joined it. This task still owns its own tabs, and they
+                // would otherwise stay behind forever: close only those in the
+                // shared group, and never the tab the person is viewing.
+                if active_group.as_deref() == Some(group_id.as_str()) {
+                    complete = false;
+                    continue;
+                }
+                close_owned_pages_in_group(browser, ownership, key, &group_id).await;
                 ownership.forget_group_by_ref(key, &group_id).await;
             }
+            continue;
+        }
+        // A group the person is browsing in is not cleanup's to hide or close.
+        // Keep the retained entry so a later sweep can finish once they leave.
+        if active_group.as_deref() == Some(group_id.as_str()) {
+            complete = false;
             continue;
         }
         if !close && group.collapsed {
@@ -1246,6 +1452,8 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("late tab missing"))?;
         assert_eq!(late["windowId"], 1);
         assert_eq!(late["groupId"].as_str(), replacement.as_deref());
+        // The person is looking at another tab while cleanup runs.
+        transport.activate_tab(102);
         assert!(close_agent_tab_group(Some(&browser), &ownership, &key).await);
         assert!(
             transport
@@ -1327,6 +1535,8 @@ mod tests {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("borrowed tab missing"))?;
         assert_eq!(tab["groupId"], borrowed_id);
+        // The person is looking at another tab while cleanup runs.
+        transport.activate_tab(102);
         assert!(close_agent_tab_group(Some(&browser), &ownership, &key).await);
         let remaining = root.cdp("Browser.getTabGroups", json!({}), None).await?;
         let remaining = remaining["groups"]
@@ -1338,6 +1548,149 @@ mod tests {
             remaining
                 .iter()
                 .all(|group| group["groupId"].as_str() != owned.as_deref())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sessions_of_one_agent_share_one_group_and_survive_retention() -> anyhow::Result<()> {
+        use crate::{
+            api::mcp::{
+                dispatch::ToolIdentity,
+                test_support::{ProfileConnection, tool_call},
+            },
+            services::sessions::{ClawTargetStore, Session},
+        };
+        let transport = ProfileConnection::new();
+        let browser = crate::api::mcp::test_support::current_session(transport.clone());
+        browser.pages.list().await?;
+        let mut first = tool_call("tabs", json!({"action":"new"})).await?;
+        first.browser_session = Some(browser.clone());
+        first.view = Some(
+            BrowserView::capture(
+                browser.clone(),
+                Some(ProfileConnection::binding("eng", 1, 1)),
+                None,
+            )
+            .await,
+        );
+
+        // A second conversation of the same agent product, as the next stateless
+        // call creates when the client drops the session handle.
+        let agent = first
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+            .agent
+            .clone();
+        let second_session = Session::new(
+            AppSessionId::new("s2"),
+            agent,
+            ConversationIdentity::new("codex", "brave-badger".to_string()),
+            "Codex".to_string(),
+            tokio::time::Instant::now(),
+        );
+        first
+            .state
+            .sessions
+            .insert_for_testing(second_session.clone())
+            .await;
+        let mut second = first.clone();
+        second.created_page_snapshots = Arc::default();
+        second.session_id = second_session.id().clone();
+        second.default_tab_group_id = None;
+        second.identity = Some(ToolIdentity {
+            session: second_session.clone(),
+            agent: second_session.agent().clone(),
+            ownership_key: second_session.convo_id().clone(),
+            agent_label: "Codex".to_string(),
+        });
+        second.target_store = Arc::new(ClawTargetStore {
+            bindings: first.state.targets.clone(),
+            session: second_session.id().clone(),
+        });
+
+        let root = BrowserView::unbound(browser.clone(), None);
+        root.cdp(
+            "Browser.createTab",
+            json!({"url":"https://synthetic.invalid/one", "windowId":1}),
+            None,
+        )
+        .await?;
+        browser.pages.list().await?;
+        let first_page = created_page(&first, 4)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("first page missing"))?;
+        run_tab_group_work(first.clone(), Some(first_page)).await;
+
+        root.cdp(
+            "Browser.createTab",
+            json!({"url":"https://synthetic.invalid/two", "windowId":1}),
+            None,
+        )
+        .await?;
+        root.cdp(
+            "Browser.createTab",
+            json!({"url":"https://synthetic.invalid/three", "windowId":1}),
+            None,
+        )
+        .await?;
+        // A duplicate group left by an earlier stateless call, as the real
+        // window has a dozen of them.
+        root.cdp(
+            "Browser.createTabGroup",
+            json!({"tabIds":[106], "title":"codex/stale-task"}),
+            None,
+        )
+        .await?;
+        browser.pages.list().await?;
+        let second_page = created_page(&second, 5)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("second page missing"))?;
+        run_tab_group_work(second.clone(), Some(second_page)).await;
+
+        let groups = transport
+            .groups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(groups.len(), 1, "one agent, one group: {groups:?}");
+        let members = groups[0]["tabIds"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("tabIds missing"))?;
+        assert!(members.contains(&json!(104)));
+        assert!(members.contains(&json!(105)));
+        assert!(
+            members.contains(&json!(106)),
+            "the stale group was folded in"
+        );
+        let creates = transport
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(method, _)| method == "Browser.createTabGroup")
+            .count();
+        // One for the first session and one seeded stale group above.
+        assert_eq!(creates, 2);
+
+        // Retention of one task must leave the shared group (and the other
+        // task's tab) open.
+        let ownership = first.state.sessions.ownership();
+        let first_key = first
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+            .ownership_key
+            .clone();
+        assert!(close_agent_tab_group(Some(&browser), &ownership, &first_key).await);
+        assert_eq!(
+            transport
+                .groups
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1
         );
         Ok(())
     }
@@ -1992,6 +2345,8 @@ mod tests {
         );
         // Lifecycle covers all groups, rather than losing the old run's group behind
         // whichever group most recently updated the conversation's presentation.
+        // The person is not viewing any of them, so cleanup may close.
+        transport.clear_active_tab();
         assert!(close_agent_tab_group(Some(&browser), &ownership, &key).await);
         assert!(ownership.groups(&key).await.is_empty());
         Ok(())
@@ -2562,6 +2917,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retention_never_hides_or_closes_the_group_the_person_is_viewing() -> anyhow::Result<()>
+    {
+        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        let transport = ProfileConnection::new();
+        let browser = crate::api::mcp::test_support::current_session(transport.clone());
+        browser.pages.list().await?;
+        let mut call = tool_call("tabs", json!({"action":"new"})).await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(
+            BrowserView::capture(
+                browser.clone(),
+                Some(ProfileConnection::binding("eng", 1, 1)),
+                None,
+            )
+            .await,
+        );
+        let created = created_page(&call, 1).await;
+        run_tab_group_work(call.clone(), created).await;
+        let ownership = call.state.sessions.ownership();
+        let key = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+            .ownership_key
+            .clone();
+        let group = ownership
+            .tab_group_ref(&key)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("group missing"))?;
+        assert_eq!(
+            transport.tabs.lock().unwrap_or_else(|p| p.into_inner())[0]["groupId"],
+            group,
+            "the fixture's active tab is in the agent group"
+        );
+
+        // Collapsing would hide the tab and make Chrome activate a neighbour;
+        // closing would take the person's tab with it.
+        assert!(!collapse_agent_tab_group(Some(&browser), &ownership, &key).await);
+        assert!(!ownership.tab_group_collapsed(&key).await);
+        assert!(!close_agent_tab_group(Some(&browser), &ownership, &key).await);
+        assert!(
+            transport
+                .groups
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|open| open["groupId"] == group)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn retained_group_collapse_keeps_state_when_existence_is_unknown() -> anyhow::Result<()> {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group("group-1", [101]);
@@ -2863,137 +3270,6 @@ mod tests {
             ownership.owner_of_page(&PageId(1)).await.as_ref(),
             Some(earlier.convo_id()),
             "borrowing a group preserves the earlier task's actual tab ownership"
-        );
-        Ok(())
-    }
-
-    fn note_text(result: &ToolResult) -> String {
-        result
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    async fn apply_tabs_new(call: &ToolCall) -> Option<ToolResult> {
-        let result = ToolResult::text("opened", Some(json!({ "page": 1 })));
-        apply(ToolEffectContext {
-            call,
-            result: &result,
-            cancelled: false,
-            duration_ms: 1,
-        })
-        .await
-        .unwrap_or_else(|error| panic!("effect failed: {error}"))
-    }
-
-    /// The nudge that needs no memory. Both texts already tell an agent to reuse
-    /// its group and a live client skipped them, so the one call that starts a
-    /// second group names the candidates with their ids.
-    #[tokio::test]
-    async fn starting_a_group_names_the_groups_already_titled_for_this_client() -> anyhow::Result<()>
-    {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group_titled("group-earlier", "codex/invoice-run", [101]);
-        recorder.seed_group_titled("group-legacy", "codex-mcp-client/legacy-task", [103]);
-        recorder.seed_group_titled("group-truncated", "codex-posthog/dashboard", [104]);
-        recorder.seed_group_titled("group-theirs", "cowork/research", [102]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        // The first tabs new of a fresh connection: no group for this session yet.
-        call.default_tab_group_id = None;
-
-        let annotated = apply_tabs_new(&call)
-            .await
-            .unwrap_or_else(|| panic!("expected a note naming the earlier group"));
-        let text = note_text(&annotated);
-
-        assert!(text.contains("codex/invoice-run"), "{text}");
-        assert!(text.contains("codex-mcp-client/legacy-task"), "{text}");
-        assert!(text.contains("codex-posthog/dashboard"), "{text}");
-        assert!(text.contains("may be earlier tasks"), "{text}");
-        assert!(!text.contains("they are tasks of yours"), "{text}");
-        assert!(
-            text.contains("group-earlier"),
-            "names the id to pass: {text}"
-        );
-        assert!(text.contains("groupId"), "names the argument: {text}");
-        assert!(
-            !text.contains("cowork/research"),
-            "another client's group is not a candidate of mine: {text}"
-        );
-        assert!(
-            text.contains("opened"),
-            "the original result survives: {text}"
-        );
-        Ok(())
-    }
-
-    /// An agent that named a group is already doing what the note would ask for.
-    #[tokio::test]
-    async fn naming_a_group_suppresses_the_nudge() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group_titled("group-earlier", "codex/invoice-run", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = crate::api::mcp::test_support::tool_call(
-            "tabs",
-            json!({ "action": "new", "groupId": "group-earlier" }),
-        )
-        .await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        call.default_tab_group_id = None;
-
-        assert!(
-            apply_tabs_new(&call).await.is_none(),
-            "an agent already passing a groupId needs no nudge"
-        );
-        Ok(())
-    }
-
-    /// Mid-task, not reconnecting. The session has its group and every later tab
-    /// would otherwise carry the note.
-    #[tokio::test]
-    async fn a_session_that_already_has_a_group_gets_no_nudge() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group_titled("group-earlier", "codex/invoice-run", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        call.default_tab_group_id = Some("group-mine".to_string());
-
-        assert!(
-            apply_tabs_new(&call).await.is_none(),
-            "a session mid-task must not be told to reuse something"
-        );
-        Ok(())
-    }
-
-    /// A client's genuine first task. Nothing is its own, so there is nothing to
-    /// suggest and the note would be noise.
-    #[tokio::test]
-    async fn no_group_of_this_clients_own_means_no_nudge() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group_titled("group-theirs", "cowork/research", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        call.default_tab_group_id = None;
-
-        assert!(
-            apply_tabs_new(&call).await.is_none(),
-            "only this client's own groups are candidates"
         );
         Ok(())
     }

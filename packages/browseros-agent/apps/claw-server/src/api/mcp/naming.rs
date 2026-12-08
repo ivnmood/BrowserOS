@@ -51,7 +51,7 @@ fn legacy_client_prefix(slug: &str) -> &str {
 
 /// Reported product metadata wins for presentation; the original agent slug stays
 /// available for custom names and keeps owning conversations, claims, and colors.
-fn session_client_prefix(session: &Session) -> &str {
+pub(crate) fn session_client_prefix(session: &Session) -> &str {
     client_product_prefix(session.client_name())
         .or(session.declared_client_product())
         .unwrap_or_else(|| client_prefix_from_slug(session.agent().slug()))

@@ -211,6 +211,23 @@ impl ProfileConnection {
         *epoch += 1;
     }
 
+    /// Models the person switching tabs: exactly one tab is active afterwards.
+    pub(crate) fn activate_tab(&self, tab_id: i64) {
+        self.clear_active_tab();
+        let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab["tabId"] == tab_id) {
+            tab["isActive"] = serde_json::json!(true);
+        }
+    }
+
+    /// Models a moment where none of the modeled tabs holds the person's view.
+    pub(crate) fn clear_active_tab(&self) {
+        let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+        for tab in tabs.iter_mut() {
+            tab["isActive"] = serde_json::json!(false);
+        }
+    }
+
     fn dispatch<'a>(
         &'a self,
         expected_epoch: Option<u64>,
@@ -311,6 +328,9 @@ impl ProfileConnection {
                     let id = 101 + i64::try_from(tabs.len()).map_err(|_| error("too many tabs"))?;
                     let mut tab = Self::tab(id, window_id, profile);
                     tab["url"] = params["url"].clone();
+                    // The server always opens agent pages in the background, so a new
+                    // tab never takes the active slot from the person's tab.
+                    tab["isActive"] = serde_json::json!(false);
                     tabs.push(tab.clone());
                     Ok(json!({"tab":tab}))
                 }

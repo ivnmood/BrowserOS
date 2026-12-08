@@ -55,6 +55,11 @@ impl fmt::Display for TabGroupColor {
 pub struct PageOwnership {
     inner: RwLock<Inner>,
     group_operation_locks: Mutex<HashMap<ConvoId, Weak<GroupOperationLock>>>,
+    /// Serializes discovery and creation of the one group an agent product shares
+    /// in a window. Keyed by `{windowId}|{client prefix}` rather than by
+    /// conversation, because the conversations that race for it are different
+    /// sessions of the same agent.
+    agent_group_locks: Mutex<HashMap<String, Weak<GroupOperationLock>>>,
 }
 
 #[derive(Debug, Default)]
@@ -156,6 +161,21 @@ impl PageOwnership {
         }
         let lock = Arc::new(Mutex::new(()));
         locks.insert(convo_id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
+    /// Serializes joining or creating the shared group for one agent product in
+    /// one window. Without it, two sessions that start together both list no
+    /// group and both create one, which is exactly the fan-out this lock
+    /// prevents.
+    pub(crate) async fn agent_group_operation_lock(&self, key: &str) -> Arc<GroupOperationLock> {
+        let mut locks = self.agent_group_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key.to_string(), Arc::downgrade(&lock));
         lock
     }
 
@@ -348,6 +368,43 @@ impl PageOwnership {
             }
         }
         inner.remove_empty_convos();
+    }
+
+    /// Marks a group as shared by every conversation that references it.
+    ///
+    /// A group joined by a second agent product task is infrastructure, not one
+    /// task's resource: closing it at either task's retention would close the
+    /// other task's tabs (Chrome closes a group's tabs with the group). Borrowed
+    /// groups are skipped by retention cleanup, and later joiners mark
+    /// themselves borrowed as they adopt it.
+    pub(crate) async fn share_group(&self, group_ref: &str) {
+        let mut inner = self.inner.write().await;
+        for convo in inner.convos.values_mut() {
+            for group in convo
+                .retained_groups
+                .values_mut()
+                .chain(convo.group.iter_mut())
+            {
+                if group.group_ref.as_deref() == Some(group_ref) {
+                    group.borrowed = true;
+                }
+            }
+        }
+    }
+
+    /// Whether any conversation already treats this group as shared.
+    ///
+    /// A task line that rejoins its own group must not take it back as an owned
+    /// resource while other tasks are still working in it.
+    pub(crate) async fn group_is_shared(&self, group_ref: &str) -> bool {
+        let inner = self.inner.read().await;
+        inner.convos.values().any(|convo| {
+            convo
+                .retained_groups
+                .values()
+                .chain(convo.group.iter())
+                .any(|group| group.borrowed && group.group_ref.as_deref() == Some(group_ref))
+        })
     }
 
     /// A projected listing can prove a group is no longer this capture's destination,
@@ -657,6 +714,43 @@ mod tests {
 
         assert_eq!(ownership.owner_of_page(&PageId(1)).await, Some(cowork));
         assert!(ownership.owned_pages(&codex).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_group_locks_are_keyed_by_window_and_prefix() {
+        let ownership = PageOwnership::new();
+
+        let first = ownership.agent_group_operation_lock("1|opencode").await;
+        let again = ownership.agent_group_operation_lock("1|opencode").await;
+        let other_window = ownership.agent_group_operation_lock("2|opencode").await;
+        let other_agent = ownership.agent_group_operation_lock("1|codex").await;
+
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        assert!(!std::sync::Arc::ptr_eq(&first, &other_window));
+        assert!(!std::sync::Arc::ptr_eq(&first, &other_agent));
+    }
+
+    #[tokio::test]
+    async fn sharing_a_group_keeps_later_owners_from_taking_it_back() {
+        let ownership = PageOwnership::new();
+        let first = ConvoId::new("opencode-quiet-weasel");
+        let second = ConvoId::new("opencode-zesty-finch");
+        ownership
+            .set_tab_group_ref(first.clone(), Some("G".to_string()))
+            .await;
+        ownership
+            .set_tab_group_ref(second.clone(), Some("G".to_string()))
+            .await;
+        assert!(!ownership.group_is_shared("G").await);
+
+        ownership.share_group("G").await;
+        assert!(ownership.group_is_shared("G").await);
+
+        // A task line that rejoins later still sees a shared group.
+        ownership
+            .set_tab_group_ref(ConvoId::new("opencode-keen-beaver"), Some("G".to_string()))
+            .await;
+        assert!(ownership.group_is_shared("G").await);
     }
 
     #[tokio::test]
