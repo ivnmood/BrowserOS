@@ -149,6 +149,7 @@
     "adm-zip": "0.6.1",
     "body-parser": "2.4.0",
     "compression": "1.8.2",
+    "css-what": "8.1.0",
     "esbuild": "0.28.2",
     "fallow": "3.52.0",
     "glob": "14.0.7",
