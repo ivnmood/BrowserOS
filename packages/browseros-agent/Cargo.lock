@@ -309,7 +309,7 @@ name = "browseros-cdp"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "reqwest 0.12.28",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -343,7 +343,7 @@ name = "browseros-decide"
 version = "0.1.0"
 dependencies = [
  "browseros-core",
- "reqwest 0.12.28",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "thiserror",
@@ -527,7 +527,7 @@ dependencies = [
  "pulldown-cmark",
  "rand 0.9.5",
  "regex",
- "reqwest 0.12.28",
+ "reqwest 0.13.5",
  "ress",
  "rmcp",
  "rquickjs",
@@ -1984,7 +1984,7 @@ dependencies = [
  "browseros-mcp",
  "futures-util",
  "rand 0.9.5",
- "reqwest 0.12.28",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tempfile",
@@ -2188,7 +2188,7 @@ dependencies = [
  "opentelemetry_sdk",
  "percent-encoding",
  "prost",
- "reqwest 0.12.28",
+ "reqwest 0.13.5",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -3035,6 +3035,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

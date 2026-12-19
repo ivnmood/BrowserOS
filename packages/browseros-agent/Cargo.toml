@@ -70,7 +70,7 @@ ts-rs = "=12.0.1"
 axum = "0.8"
 http = "1"
 tower = { version = "0.5", features = ["util"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 posthog-rs = { version = "0.21", default-features = false, features = ["async-client"] }
 chrono = { version = "0.4", default-features = false }
 # Deliberately minimal. The default feature set installs a panic hook and a tracing
@@ -115,7 +115,7 @@ toml = "0.9"
 # neo-telemetry's OpenTelemetry set. The four opentelemetry crates release in lockstep and a minor
 # mismatch fails at the type level, so they move together. OTLP over HTTP only, protobuf and JSON:
 # no gRPC, so no tonic. No HTTP client feature either: neo-telemetry hands the exporters its own
-# client over the reqwest 0.12 above, which also speaks Unix sockets, so neo-server's graph keeps
+# client over the reqwest 0.13 above, which also speaks Unix sockets, so neo-server's graph keeps
 # one HTTP/TLS stack (rustls, ring) and gains no reqwest 0.13. `internal-logs` reports dropped
 # spans and failed exports through tracing; `experimental_metrics_custom_reader` exposes the
 # manual reader that neo-telemetry's own Prometheus text renderer reads.
