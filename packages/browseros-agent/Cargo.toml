@@ -59,7 +59,7 @@ serde_repr = "0.1"
 serde-saphyr = { version = "0.0.29", default-features = false, features = ["deserialize"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 sha2 = "0.10"
-jsonc-parser = { version = "0.33", features = ["cst", "serde_json"] }
+jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
 toml_edit = "0.23"
 rmcp = { version = "3.2", features = ["server", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.0"
