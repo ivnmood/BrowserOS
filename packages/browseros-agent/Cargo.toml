@@ -60,7 +60,7 @@ serde-saphyr = { version = "0.0.29", default-features = false, features = ["dese
 pulldown-cmark = { version = "0.13", default-features = false }
 sha2 = "0.10"
 jsonc-parser = { version = "0.33", features = ["cst", "serde_json"] }
-toml_edit = "0.22"
+toml_edit = "0.23"
 rmcp = { version = "3.2", features = ["server", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.0"
 # Prints neo-playwright's op input and result types as the prelude's TypeScript
