@@ -180,13 +180,13 @@ pub fn triage_editor(
     let file = TriageFile {
         features: triage_features(&plan.unclaimed),
     };
-    fs::write(&path, serde_yaml::to_string(&file)?)
+    fs::write(&path, serde_saphyr::to_string(&file)?)
         .with_context(|| format!("writing {}", path.display()))?;
     open_editor(&path)?;
     let edited =
         fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let edited: TriageFile =
-        serde_yaml::from_str(&edited).with_context(|| format!("parsing {}", path.display()))?;
+        serde_saphyr::from_str(&edited).with_context(|| format!("parsing {}", path.display()))?;
     apply_triage_file(ctx, edited)?;
     run(ctx, &AnnotateOptions::default(), progress)
 }

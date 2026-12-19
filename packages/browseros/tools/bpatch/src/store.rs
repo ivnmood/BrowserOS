@@ -34,7 +34,7 @@ impl Store {
         let features_path = metadata_file_path(&dir, FEATURES_FILE, LEGACY_FEATURES_FILE)?;
         let store_yaml =
             fs::read(&store_path).with_context(|| format!("reading {}", store_path.display()))?;
-        let metadata: StoreMetadata = serde_yaml::from_slice(&store_yaml)
+        let metadata: StoreMetadata = serde_saphyr::from_slice(&store_yaml)
             .with_context(|| format!("parsing {}", store_path.display()))?;
         let features_yaml = fs::read(&features_path)
             .with_context(|| format!("reading {}", features_path.display()))?;
@@ -266,7 +266,7 @@ impl Store {
 
     fn store_yaml_bytes(&self) -> Result<Vec<u8>> {
         if self.metadata_dirty || self.store_yaml.is_empty() {
-            return Ok(serde_yaml::to_string(&self.metadata)?.into_bytes());
+            return Ok(serde_saphyr::to_string(&self.metadata)?.into_bytes());
         }
         Ok(self.store_yaml.clone())
     }
@@ -400,7 +400,7 @@ struct FeatureYaml {
 }
 
 fn parse_features_yaml(bytes: &[u8]) -> Result<Features> {
-    let parsed: FeaturesYaml = serde_yaml::from_slice(bytes)?;
+    let parsed: FeaturesYaml = serde_saphyr::from_slice(bytes)?;
     let mut features = BTreeMap::new();
     for (name, feature) in parsed.features.unwrap_or_default() {
         let paths = feature.files.unwrap_or_default();
