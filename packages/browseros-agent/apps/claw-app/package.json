@@ -37,7 +37,7 @@
     "@streamdown/mermaid": "^1.0.6",
     "@tabler/icons-react": "^3.60.0",
     "@tanstack/react-query": "^5.108.9",
-    "@xyflow/react": "^12.12.0",
+    "@xyflow/react": "^13.1.0",
     "ai": "^7.1.15",
     "ansi-to-react": "^6.2.6",
     "class-variance-authority": "^0.7.1",
