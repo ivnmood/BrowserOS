@@ -89,7 +89,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 socket2 = "0.6"
 url = "2"
-base64 = "0.22"
+base64 = "0.23"
 ed25519-dalek = { version = "3" }
 bytes = "1"
 imagesize = "0.15"

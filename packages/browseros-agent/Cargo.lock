@@ -325,7 +325,7 @@ dependencies = [
 name = "browseros-core"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "browseros-cdp",
  "futures-util",
  "serde",
@@ -356,7 +356,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "browseros-cdp",
  "browseros-core",
  "futures-util",
@@ -505,7 +505,7 @@ version = "0.0.104"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "browseros-cdp",
  "browseros-core",
  "browseros-decide",
@@ -1978,7 +1978,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "browseros-cdp",
  "browseros-core",
  "browseros-mcp",
@@ -2003,7 +2003,7 @@ name = "neo-http"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "browseros-cdp",
  "browseros-core",
  "futures-util",
@@ -2032,7 +2032,7 @@ dependencies = [
 name = "neo-playwright"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "browseros-cdp",
  "browseros-core",
  "futures-util",
@@ -2057,7 +2057,7 @@ dependencies = [
 name = "neo-screencast"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "browseros-cdp",
  "browseros-core",
  "bytes",
@@ -2083,7 +2083,7 @@ name = "neo-server"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "browseros-cdp",
  "browseros-core",
  "clap",
@@ -2135,7 +2135,7 @@ dependencies = [
 name = "neo-snapshot-apc"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "browseros-cdp",
  "neo-snapshot",
  "neo-snapshot-apc",
