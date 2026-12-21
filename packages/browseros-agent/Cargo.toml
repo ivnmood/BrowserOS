@@ -111,7 +111,7 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 tempfile = "3.14"
 percent-encoding = "2.3"
 sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
-toml = "0.9"
+toml = "1.2"
 # neo-telemetry's OpenTelemetry set. The four opentelemetry crates release in lockstep and a minor
 # mismatch fails at the type level, so they move together. OTLP over HTTP only, protobuf and JSON:
 # no gRPC, so no tonic. No HTTP client feature either: neo-telemetry hands the exporters its own
