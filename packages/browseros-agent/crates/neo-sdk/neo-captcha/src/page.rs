@@ -53,7 +53,7 @@ fn marked_scan(nonce: &str, count: usize, truncated: bool, function: &str) -> St
 }
 
 fn scan_nonce() -> String {
-    ulid::Ulid::new().to_string()
+    ulid::Ulid::generate().to_string()
 }
 
 /// Enumerated frames together with whether every child iframe on the page could be inspected.

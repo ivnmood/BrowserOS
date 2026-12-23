@@ -179,7 +179,7 @@ impl EventLog {
     /// An empty log holding the newest `capacity` events, with a fresh boot id.
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            boot: Ulid::new().to_string(),
+            boot: Ulid::generate().to_string(),
             ring: Mutex::new(Ring {
                 capacity,
                 next: 1,

@@ -251,7 +251,7 @@ impl Sessions {
         agent: ClientIdentity,
         client: ClientInfo,
     ) -> AppResult<Arc<Session>> {
-        let id = SessionId::new(Ulid::new().to_string());
+        let id = SessionId::new(Ulid::generate().to_string());
         self.mint_with_id(id, agent, client, None, true).await
     }
 

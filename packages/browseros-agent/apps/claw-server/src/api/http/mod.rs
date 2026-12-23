@@ -283,7 +283,7 @@ async fn options_preflight(req: Request, next: Next) -> Response {
 }
 
 pub async fn request_context(mut req: Request, next: Next) -> Response {
-    let request_id = RequestId(Ulid::new().to_string());
+    let request_id = RequestId(Ulid::generate().to_string());
     req.extensions_mut().insert(request_id.clone());
     let method = req.method().clone();
     let path = req.uri().path().to_string();

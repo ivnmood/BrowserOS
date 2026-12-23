@@ -23,7 +23,7 @@ pub(crate) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id"
 /// The middleware on every route (`axum::middleware::from_fn`). Logs inside the request run
 /// in a span that carries the id.
 pub(crate) async fn stamp(request: Request, next: Next) -> Response {
-    let id = Ulid::new();
+    let id = Ulid::generate();
     let span = tracing::info_span!(
         "host_request",
         request_id = %id,
@@ -36,7 +36,7 @@ pub(crate) async fn stamp(request: Request, next: Next) -> Response {
 
 /// Stamps a response made outside the router: the host auth's refusals, which never reach it.
 pub(crate) fn stamp_alone(response: Response) -> Response {
-    finish(response, Ulid::new())
+    finish(response, Ulid::generate())
 }
 
 fn finish(response: Response, id: Ulid) -> Response {

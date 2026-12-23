@@ -227,7 +227,7 @@ impl ClawMcpService {
             await_help_tool: await_help_tool(),
             output_files: browseros_mcp::output_file::create_browser_output_file_access(),
             lifecycle: Arc::new(Mutex::new(ServiceLifecycle::default())),
-            fallback_session_id: SessionId::new(format!("stdio-{}", Ulid::new())),
+            fallback_session_id: SessionId::new(format!("stdio-{}", Ulid::generate())),
             closed: AtomicBool::new(false),
         }
     }
@@ -643,7 +643,7 @@ impl ClawMcpService {
             }
         };
         let params = HelpOpenParams {
-            request_id: format!("help-{}", Ulid::new()),
+            request_id: format!("help-{}", Ulid::generate()),
             reason: reason.to_string(),
             details: string_arg("details"),
             resume_hint: string_arg("resumeHint"),

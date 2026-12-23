@@ -157,7 +157,7 @@ impl SkillRunService {
             self.repo.first_errored_tool(session_id).await?
         };
         let row = skill_runs::Model {
-            id: Ulid::new().to_string(),
+            id: Ulid::generate().to_string(),
             skill_name: skill_name.to_owned(),
             session_id: session_id.to_owned(),
             run_number,

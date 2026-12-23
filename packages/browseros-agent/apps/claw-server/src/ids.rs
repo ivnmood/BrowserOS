@@ -97,7 +97,7 @@ pub struct DispatchId(String);
 impl DispatchId {
     #[must_use]
     pub fn new() -> Self {
-        Self(Ulid::new().to_string())
+        Self(Ulid::generate().to_string())
     }
 
     #[must_use]

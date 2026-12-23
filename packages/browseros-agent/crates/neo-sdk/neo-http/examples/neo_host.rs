@@ -230,7 +230,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // What the app does at startup: read the token file, bind the socket owner-and-group only,
     // and take the peer rule from the socket it just made.
     let token_file = dir.join("token");
-    std::fs::write(&token_file, format!("{}{}\n", Ulid::new(), Ulid::new()))?;
+    std::fs::write(
+        &token_file,
+        format!("{}{}\n", Ulid::generate(), Ulid::generate()),
+    )?;
     let token = HostToken::parse(&std::fs::read_to_string(&token_file)?)?;
     let socket = dir.join("host.sock");
     if socket.exists() {

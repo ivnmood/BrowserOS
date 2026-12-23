@@ -218,7 +218,7 @@ impl CaptchaSolver {
         driver: &impl SolveDriver,
     ) -> Result<SolveOutcome, SolveRefusal> {
         let started = Instant::now();
-        let request_id = format!("cap_{}", ulid::Ulid::new());
+        let request_id = format!("cap_{}", ulid::Ulid::generate());
         let lease = self
             .reservations()
             .try_reserve(page_id.0, &request_id)
