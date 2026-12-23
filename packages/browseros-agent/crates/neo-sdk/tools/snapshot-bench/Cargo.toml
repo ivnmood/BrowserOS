@@ -12,9 +12,9 @@ description = "Times neo-snapshot's render beside today's TypeScript renderer in
 [dependencies]
 neo-snapshot = { path = "../../neo-snapshot" }
 # The version the SDK's lockfile holds, its -core and -sys pinned the same in this lockfile, so
-# the old engine is the QuickJS the server runs. `rust-alloc` routes QuickJS's own allocations
+# this is the QuickJS engine the server runs. `rust-alloc` routes QuickJS's own allocations
 # through Rust's global allocator, which this binary counts, so one counter reads both engines.
-rquickjs = { version = "=0.12.1", default-features = false, features = ["std", "rust-alloc"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "rust-alloc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [profile.release]

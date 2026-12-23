@@ -815,7 +815,7 @@ async fn execute_quickjs(
         })))
         .await;
     let context = AsyncContext::full(&runtime).await.map_err(engine_error)?;
-    let result = context
+    let result = match context
         .async_with(async |ctx| {
             install_globals(&ctx, tool_ctx, logs.clone(), control.clone())?;
             ctx.eval::<(), _>(BOOTSTRAP_JS).catch(&ctx).map_err(|err| {
@@ -906,7 +906,20 @@ async fn execute_quickjs(
                 }
             }
         })
-        .await;
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            let message = context
+                .with(|ctx| {
+                    err.into_value(&ctx)
+                        .map(|value| js_value_string(&ctx, value))
+                        .unwrap_or_else(|error| error.to_string())
+                })
+                .await;
+            Err(RunError::Engine(message))
+        }
+    };
     runtime.set_interrupt_handler(None).await;
     result
 }

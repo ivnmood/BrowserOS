@@ -202,6 +202,7 @@ mod tests {
                     .map_err(|err| err.to_string())
             })
             .await
+            .map_err(anyhow::Error::msg)?
             .map_err(anyhow::Error::msg)?;
         let report: Value = serde_json::from_str(&report)?;
 

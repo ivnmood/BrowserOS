@@ -167,7 +167,8 @@ pub(crate) fn run_script<'a>(
         let code = script.to_owned();
         let settled = context
             .async_with(async move |ctx| evaluate(&ctx, &natives, &code, &init).await)
-            .await;
+            .await
+            .map_err(|error| error.to_string())?;
         // The context before the runtime; an op the script left pending (the event pump's long
         // poll) is dropped with the runtime, as claw-sdk drops a run's background ops at its end.
         drop(context);

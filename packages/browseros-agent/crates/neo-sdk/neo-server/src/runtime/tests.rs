@@ -65,7 +65,8 @@ async fn quickjs_globals() -> Result<BTreeSet<String>, TestError> {
             ctx.eval("Object.getOwnPropertyNames(globalThis)")
                 .map_err(|error| error.to_string())
         })
-        .await;
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(names?.into_iter().collect())
 }
 
@@ -1257,7 +1258,8 @@ fn surrogate_wire_readers_repair_before_script_observation() -> Result<(), TestE
                 .await;
                 result.map_err(|error| error.to_string())
             })
-            .await;
+            .await
+            .map_err(|error| error.to_string())?;
         assert_eq!(
             serde_json::from_str::<Value>(&result?)?,
             json!({ "ok": {
@@ -1485,30 +1487,45 @@ fn console_lines_come_back_with_their_level() -> Result<(), TestError> {
 
 /// The two forms QuickJS reports a full heap in, which `run_script::is_out_of_memory` relies on:
 /// rquickjs commits only to an exception at the limit, so this pins what that exception is, on
-/// the real engine. A large allocation that fails leaves room for an `InternalError`; a heap
-/// filled to the brim by small ones cannot build one, and QuickJS throws `null`. A small limit
-/// keeps the fill quick, so the long-task bound never cuts it short on a loaded machine.
+/// the real engine. QuickJS-ng 0.16.2 marks an `InternalError` uncatchable, so a large failed
+/// allocation leaves `eval` as that exception; a heap filled to the brim by small ones cannot
+/// build one, and QuickJS throws the catchable `null`. A small limit keeps the fill quick, so
+/// the long-task bound never cuts it short on a loaded machine.
 #[test]
 fn a_full_heap_is_reported_in_quickjs_s_two_forms() -> Result<(), TestError> {
     let runtime = Runtime::new()?;
     let context = Context::full(&runtime)?;
     runtime.set_memory_limit(8 * 1024 * 1024);
-    // A list of small objects has no backing store to grow, so its last failed allocation is
-    // small and leaves no room for the error; an array of `{}` can fail on its store instead.
-    for (fill, expected) in [
-        (
-            "held = [held, new Array(1e5).fill(7)]",
-            "InternalError: out of memory",
-        ),
-        ("held = { next: held }", "null"),
-    ] {
-        let code = format!(
-            "(() => {{ let held = null; try {{ for (;;) {fill}; }} catch (e) {{ held = null; \
-             return e === null ? 'null' : e.name + ': ' + e.message }} }})()"
+    let fill = "held = [held, new Array(1e5).fill(7)]";
+    let code = format!(
+        "(() => {{ let held = null; try {{ for (;;) {fill}; }} catch (e) {{ held = null; \
+         return e === null ? 'null' : e.name + ': ' + e.message }} }})()"
+    );
+    let (name, message) = context.with(|ctx| {
+        let error = ctx.eval::<String, _>(code.as_str()).unwrap_err();
+        assert!(
+            matches!(error, rquickjs::Error::Exception),
+            "InternalError is uncatchable: {error:?}"
         );
-        let got = context.with(|ctx| ctx.eval::<String, _>(code.as_str()))?;
-        assert_eq!(got, expected, "{fill}");
-    }
+        let caught = ctx.catch();
+        let object = caught.as_object().expect("InternalError object");
+        (
+            object.get::<_, String>("name").unwrap(),
+            object.get::<_, String>("message").unwrap(),
+        )
+    });
+    assert_eq!(
+        (name.as_str(), message.as_str()),
+        ("InternalError", "out of memory"),
+        "{fill}"
+    );
+    let fill = "held = { next: held }";
+    let code = format!(
+        "(() => {{ let held = null; try {{ for (;;) {fill}; }} catch (e) {{ held = null; \
+         return e === null ? 'null' : e.name + ': ' + e.message }} }})()"
+    );
+    let got = context.with(|ctx| ctx.eval::<String, _>(code.as_str()))?;
+    assert_eq!(got, "null", "{fill}");
     Ok(())
 }
 
@@ -1762,7 +1779,7 @@ fn web_globals_have_standard_descriptors_arity_and_shadowing() -> Result<(), Tes
                 ["function", 0, true, false, true],
                 ["function", 1, true, false, true],
                 ["function", 1, true, false, true],
-                ["function", 2, true, false, true]
+                ["function", 0, true, false, true]
             ]),
             "the complete production realm exposes the standard interfaces"
         );

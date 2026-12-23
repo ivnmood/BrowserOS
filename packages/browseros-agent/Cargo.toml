@@ -102,7 +102,7 @@ regress = { version = "0.12", features = ["utf16"] }
 rand = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 serde_path_to_error = "0.1"
-rquickjs = { version = "0.12.1", default-features = false, features = ["std", "futures", "parallel"] }
+rquickjs = { version = "0.15", default-features = false, features = ["std", "futures", "parallel"] }
 clap = { version = "4.5", features = ["derive"] }
 sea-orm = { version = "1.1", default-features = false, features = ["sqlx-sqlite", "runtime-tokio", "macros"] }
 sea-orm-migration = { version = "1.1", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }

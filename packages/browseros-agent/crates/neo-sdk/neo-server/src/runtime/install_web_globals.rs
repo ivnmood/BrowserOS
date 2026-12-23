@@ -7,7 +7,7 @@ use std::io;
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Func;
-use rquickjs::{Ctx, Error, Function, Object, Value};
+use rquickjs::{Ctx, Error, Exception, Function, Object, Value};
 use serde::{Serialize, Serializer};
 use url::{Url, form_urlencoded, quirks};
 
@@ -18,23 +18,29 @@ pub(super) fn install_web_globals(ctx: &Ctx<'_>, memory_bytes: usize) -> rquickj
     let natives = Object::new(ctx.clone())?;
     natives.set(
         "parse",
-        Func::from(move |input: String, base: Option<String>| {
-            parse(&input, base.as_deref(), budget)
+        Func::from(move |ctx: Ctx<'_>, input: String, base: Option<String>| {
+            budget_error(&ctx, parse(&input, base.as_deref(), budget))
         }),
     )?;
     natives.set(
         "set",
-        Func::from(move |href: String, setter: String, value: String| {
-            set(&href, &setter, &value, budget)
-        }),
+        Func::from(
+            move |ctx: Ctx<'_>, href: String, setter: String, value: String| {
+                budget_error(&ctx, set(&href, &setter, &value, budget))
+            },
+        ),
     )?;
     natives.set(
         "formParse",
-        Func::from(move |query: String| form_parse(&query, budget)),
+        Func::from(move |ctx: Ctx<'_>, query: String| {
+            budget_error(&ctx, form_parse(&query, budget))
+        }),
     )?;
     natives.set(
         "formSerialize",
-        Func::from(move |name: String, value: String| form_serialize(&name, &value, budget)),
+        Func::from(move |ctx: Ctx<'_>, name: String, value: String| {
+            budget_error(&ctx, form_serialize(&name, &value, budget))
+        }),
     )?;
     // Own its evaluation settings as well as its natives: component-test realms include this
     // same installer without depending on the server's bridge or orchestration module.
@@ -50,6 +56,25 @@ pub(super) fn install_web_globals(ctx: &Ctx<'_>, memory_bytes: usize) -> rquickj
     let factory: Function<'_> = ctx.eval(include_str!("js/abort_globals.js"))?;
     let sleep: Value<'_> = ctx.globals().get("__neo_sleep")?;
     factory.call((sleep,))
+}
+
+/// A native budget refusal is the run's out-of-memory outcome, but it must stay a script error
+/// the agent can catch: QuickJS-ng marks its own InternalError exceptions uncatchable, so build
+/// an ordinary catchable Error carrying the same name and message.
+fn budget_error<T>(ctx: &Ctx<'_>, result: rquickjs::Result<T>) -> rquickjs::Result<T> {
+    result.map_err(|error| match error {
+        Error::Allocation => {
+            let exception = Exception::from_message(ctx.clone(), "out of memory").and_then(|ex| {
+                ex.as_object().set("name", "InternalError")?;
+                Ok(ex)
+            });
+            match exception {
+                Ok(exception) => exception.throw(),
+                Err(error) => error,
+            }
+        }
+        error => error,
+    })
 }
 
 /// The array order is shared with `web_globals.js`'s HREF..HASH constants. `quirks` implements
@@ -245,8 +270,9 @@ fn form_serialize(name: &str, value: &str, budget: NativeBudget) -> rquickjs::Re
 }
 
 /// Accounts native string work against the run's existing allowance, outside the JS heap.
-/// rquickjs emits QuickJS's OOM exception for `Error::Allocation`; the run then reports
-/// the same `neo/out_of_memory` outcome as exhausting the JS heap.
+/// The boundary turns `Error::Allocation` into a catchable `InternalError` named out of memory,
+/// so a failed operation leaves its JS receiver usable; uncaught, the run reports the same
+/// `neo/out_of_memory` outcome as exhausting the JS heap.
 #[derive(Clone, Copy)]
 struct NativeBudget(usize);
 

@@ -14,7 +14,8 @@ use rquickjs::context::EvalOptions;
 use rquickjs::function::{Async, Func};
 use rquickjs::runtime::InterruptHandler;
 use rquickjs::{
-    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Function, Object, Promise,
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, Function, JobError,
+    Object, Promise,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -237,13 +238,37 @@ async fn evaluate(
     );
     let evaluated = tokio::select! {
         biased;
-        evaluated = evaluation => evaluated,
+        evaluated = evaluation => match evaluated {
+            Ok(evaluated) => evaluated,
+            Err(error) => failed_job(&context, error).await,
+        },
         () = unsettled_after_stop(run) => Evaluated::Unsettled,
     };
     runtime.set_interrupt_handler(None).await;
     drop(context);
     drop(runtime);
     evaluated
+}
+
+/// A queued job failed with an uncatchable exception (its heap, or the interrupt handler).
+/// The exception lives in the runtime until it is turned into the script's outcome here.
+async fn failed_job(context: &AsyncContext, error: JobError) -> Evaluated {
+    context
+        .with(|ctx| match error.into_value(&ctx) {
+            Ok(value) if value.is_null() => Evaluated::Halted("out of memory".to_owned()),
+            Ok(value) => {
+                let message = match value
+                    .as_object()
+                    .and_then(|object| Exception::from_object(object.clone()))
+                {
+                    Some(exception) => CaughtError::Exception(exception).to_string(),
+                    None => CaughtError::Value(value).to_string(),
+                };
+                Evaluated::Halted(message)
+            }
+            Err(error) => Evaluated::Engine(error.to_string()),
+        })
+        .await
 }
 
 /// Inside the runtime's lock, one poll at a time: the natives, the bootstrap, the preludes, the
@@ -519,9 +544,9 @@ fn halted(run: &RunCtx, cause: Option<Halt>, message: &str) -> ScriptOutcome {
 ///
 /// The rule: QuickJS reports an allocation past `set_memory_limit` as an exception, which is all
 /// rquickjs commits to (its `big_int_oom_is_reported`); what that exception is, neither promises.
-/// QuickJS-ng 0.15.1 throws an `InternalError` whose message begins `out of memory` (also `out
-/// of memory in regexp execution`), or `null` when the heap is too full to build that error. Both
-/// forms are pinned by tests that drive the real runtime past its limit
+/// QuickJS-ng 0.16.2 throws an uncatchable `InternalError` whose message begins `out of memory`
+/// (also `out of memory in regexp execution`), or `null` when the heap is too full to build that
+/// error. Both forms are pinned by tests that drive the real runtime past its limit
 /// (`runtime/tests.rs`, `a_full_heap_*`), so an engine that reports otherwise fails there, not
 /// silently here.
 ///
