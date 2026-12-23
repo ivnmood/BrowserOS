@@ -1501,19 +1501,24 @@ fn a_full_heap_is_reported_in_quickjs_s_two_forms() -> Result<(), TestError> {
         "(() => {{ let held = null; try {{ for (;;) {fill}; }} catch (e) {{ held = null; \
          return e === null ? 'null' : e.name + ': ' + e.message }} }})()"
     );
-    let (name, message) = context.with(|ctx| {
-        let error = ctx.eval::<String, _>(code.as_str()).unwrap_err();
+    let (name, message) = context.with(|ctx| -> rquickjs::Result<(String, String)> {
+        let error = match ctx.eval::<String, _>(code.as_str()) {
+            Ok(got) => panic!("expected the uncatchable OOM error, got {got}"),
+            Err(error) => error,
+        };
         assert!(
             matches!(error, rquickjs::Error::Exception),
             "InternalError is uncatchable: {error:?}"
         );
         let caught = ctx.catch();
-        let object = caught.as_object().expect("InternalError object");
-        (
-            object.get::<_, String>("name").unwrap(),
-            object.get::<_, String>("message").unwrap(),
-        )
-    });
+        let object = caught.as_object().ok_or_else(|| {
+            rquickjs::Error::new_into_js_message("test", "object", "InternalError object")
+        })?;
+        Ok((
+            object.get::<_, String>("name")?,
+            object.get::<_, String>("message")?,
+        ))
+    })?;
     assert_eq!(
         (name.as_str(), message.as_str()),
         ("InternalError", "out of memory"),
