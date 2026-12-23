@@ -105,7 +105,7 @@
     "@browseros/agent-cursor": "workspace:*",
     "@browseros/build-server-tools": "workspace:*",
     "@browseros/shared": "workspace:*",
-    "@sentry/cli": "^3.8.4",
+    "@sentry/cli": "^4.9.0",
     "@types/bun": "^1.5.0",
     "@types/node": "^24.19.5",
     "commander": "^15.1.0",
