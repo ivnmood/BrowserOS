@@ -105,10 +105,9 @@ pub fn commit_fingerprint(doc: &FlowDoc, labels: &[String]) -> Option<String> {
     let code: String = src.split_whitespace().collect::<Vec<_>>().join(" ");
     let label = commit_label(doc, labels).unwrap_or_default();
     let sites = sites_opened_through(doc, commit).join(",");
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(format!("{commit}\n{code}\n{label}\n{sites}").as_bytes())
-    );
+    let digest = hex::encode(Sha256::digest(
+        format!("{commit}\n{code}\n{label}\n{sites}").as_bytes(),
+    ));
     Some(digest[..16].to_string())
 }
 

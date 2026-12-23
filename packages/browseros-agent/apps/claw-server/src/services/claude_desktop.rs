@@ -227,7 +227,7 @@ fn is_older(installed: &str, available: &str) -> bool {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Opens `file` with the Claude app, which routes `.mcpb` files to its installer.

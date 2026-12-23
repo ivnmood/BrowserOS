@@ -277,10 +277,11 @@ name = "browseros-cdp"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "hex",
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "socket2",
  "thiserror",
  "tokio",
@@ -1732,7 +1733,7 @@ dependencies = [
  "neo-trace",
  "percent-encoding",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "tokio-util",

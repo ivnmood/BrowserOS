@@ -113,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let protocol_json = fs::read(&protocol_path)?;
     let expected_sha = fs::read_to_string(&sha_path)?;
-    let actual_sha = format!("{:x}", Sha256::digest(&protocol_json));
+    let actual_sha = hex::encode(Sha256::digest(&protocol_json));
     if actual_sha != expected_sha.trim() {
         return Err(io::Error::other(format!(
             "{} does not match pinned SHA-256 {}",

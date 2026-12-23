@@ -798,7 +798,7 @@ fn read_content_hash(path: &Path) -> Result<Option<String>, Error> {
 }
 
 fn content_hash(content: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(content))
+    hex::encode(Sha256::digest(content))
 }
 
 fn monotonic_nonce() -> u128 {

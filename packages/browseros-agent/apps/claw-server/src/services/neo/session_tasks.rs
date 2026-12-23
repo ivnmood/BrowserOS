@@ -27,8 +27,8 @@ impl TaskKey {
             // Legacy conversation ids can contain an unbounded client name.
             // Hash only those ids so truncation cannot merge two sessions.
             Self(format!(
-                "claw-{:x}",
-                Sha256::digest(convo.as_str().as_bytes())
+                "claw-{}",
+                hex::encode(Sha256::digest(convo.as_str().as_bytes()))
             ))
         }
     }

@@ -20,7 +20,7 @@ pub fn prose_steps(skill_md: &str) -> Vec<String> {
 #[must_use]
 pub fn fingerprint(steps: &[String]) -> String {
     use sha2::{Digest, Sha256};
-    let digest = format!("{:x}", Sha256::digest(steps.join("\n").as_bytes()));
+    let digest = hex::encode(Sha256::digest(steps.join("\n").as_bytes()));
     digest[..16].to_string()
 }
 

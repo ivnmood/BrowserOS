@@ -9,7 +9,7 @@ const SURFACE: &[u8] = include_bytes!("../protocol/surface.json");
 
 #[test]
 fn protocol_source_matches_pinned_chromium_input() -> Result<(), Box<dyn Error>> {
-    let digest = format!("{:x}", Sha256::digest(PROTOCOL));
+    let digest = hex::encode(Sha256::digest(PROTOCOL));
     assert_eq!(digest, EXPECTED_SHA256.trim());
 
     let protocol: Value = serde_json::from_slice(PROTOCOL)?;
