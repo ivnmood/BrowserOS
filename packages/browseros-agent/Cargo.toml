@@ -81,7 +81,7 @@ chrono = { version = "0.4", default-features = false }
 # redaction path leaks. Scanner rather than parser: the fingerprint needs token
 # kinds, not structure, and a scanner degrades far better on unparseable input.
 ress = "0.11"
-sentry = { version = "0.46", default-features = false, features = ["reqwest", "rustls"] }
+sentry = { version = "0.49", default-features = false, features = ["reqwest", "rustls"] }
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"

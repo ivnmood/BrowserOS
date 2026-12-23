@@ -45,22 +45,20 @@ fn sentry_environment() -> &'static str {
 /// carry `release` and `environment` for version attribution and regression tracking.
 #[must_use]
 pub(crate) fn build_sentry_client(dsn: &str) -> Option<sentry::Client> {
-    let options = sentry::ClientOptions {
-        dsn: dsn.parse().ok(),
-        // `Client::from_config` installs no transport of its own. That default comes
-        // from `sentry::init` / `apply_defaults`, which are bypassed here on purpose:
-        // they also read ambient env (`SENTRY_DSN`, proxies, `SSL_VERIFY`) and attach
-        // integrations. Without this factory the client holds a valid DSN, reports
-        // itself disabled, and no event ever leaves the process.
-        transport: Some(Arc::new(sentry::transports::DefaultTransportFactory)),
-        release: Some(Cow::Borrowed(crate::VERSION)),
-        environment: Some(Cow::Borrowed(sentry_environment())),
-        // Never let Sentry infer anything about the machine or the user.
-        send_default_pii: false,
-        attach_stacktrace: false,
-        max_breadcrumbs: 0,
-        ..Default::default()
-    };
+    let mut options = sentry::ClientOptions::default();
+    options.dsn = dsn.parse().ok();
+    // `Client::from_config` installs no transport of its own. That default comes
+    // from `sentry::init` / `apply_defaults`, which are bypassed here on purpose:
+    // they also read ambient env (`SENTRY_DSN`, proxies, `SSL_VERIFY`) and attach
+    // integrations. Without this factory the client holds a valid DSN, reports
+    // itself disabled, and no event ever leaves the process.
+    options.transport = Some(Arc::new(sentry::transports::DefaultTransportFactory));
+    options.release = Some(Cow::Borrowed(crate::VERSION));
+    options.environment = Some(Cow::Borrowed(sentry_environment()));
+    // Never let Sentry infer anything about the machine or the user.
+    options.send_default_pii = false;
+    options.attach_stacktrace = false;
+    options.max_breadcrumbs = 0;
     let client = sentry::Client::from_config(options);
     client.is_enabled().then_some(client)
 }
