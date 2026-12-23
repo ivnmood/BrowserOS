@@ -371,6 +371,18 @@ impl SessionTabLedger {
             .await?)
     }
 
+    /// The conversation that holds an open claim on this Chrome tab, if any. Popup
+    /// ownership inherited by `TabRegistry` is written here by the ledger, so a page the
+    /// in-memory index has not learnt yet can still be labelled from it.
+    pub async fn open_claim_agent_for_tab(&self, tab_id: i64) -> AppResult<Option<String>> {
+        Ok(SessionTabs::find()
+            .filter(session_tabs::Column::TabId.eq(tab_id))
+            .filter(session_tabs::Column::ReleasedAt.is_null())
+            .one(self.db.connection())
+            .await?
+            .map(|row| row.agent_id))
+    }
+
     /// Whether any live session currently owns this Chrome tab (an open row).
     /// Cleanup re-checks this the instant before closing so a tab reclaimed after
     /// the orphan snapshot is not closed out from under a running session.

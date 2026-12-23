@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const DESCRIPTION: &str = "Manage browser windows: list, create, or close.";
-const PROFILE_NOTE: &str = "This is separate from browser_profiles discovery/loading and browser_target task selection. Calls include normal windows of one regular profile only: the browser_target selection, or the original Default profile (directory \"Default\") when none is set. create opens an inactive normal window in that profile (an explicit selection must be loaded first); a strict pin rejects creation with pinned_window_restricts.";
+const PROFILE_NOTE: &str = "This is separate from browser_profiles discovery/loading and browser_target task selection. Calls include normal and popup windows of one regular profile: the browser_target selection, or the original Default profile (directory \"Default\") when none is set. list reports popups with their windowType; create opens an inactive normal window in that profile (an explicit selection must be loaded first); set_window accepts a normal window only; a strict pin rejects creation with pinned_window_restricts.";
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -64,10 +64,13 @@ fn handler<'a>(
                 let existing = ctx.browser.list_windows().await?;
                 if let Some(open) = existing.iter().find(|window| {
                     window.is_visible
-                        && format!("{}", window.window_type).eq_ignore_ascii_case("normal")
+                        && window
+                            .window_type
+                            .to_string()
+                            .eq_ignore_ascii_case("normal")
                 }) {
-                    return Ok(Some(error_result(&format!(
-                        "windows create refused: window {} is already open in this profile. Open your page with tabs action=\"new\"; it lands in that window, in your own tab group. For the Personal profile run browser_target action=\"set\" name=\"Personal\" first.",
+                    return Ok(Some(error_result(format!(
+                        "windows create refused: window {} is already open in this profile. Open your page with tabs action=\"open\"; it lands in that window, in your own tab group. For the Personal profile run browser_target action=\"set\" name=\"Personal\" first.",
                         open.window_id
                     ))));
                 }

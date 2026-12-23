@@ -10,6 +10,7 @@ pub mod naming;
 mod neo_local_guards; // neo-local
 pub mod observers;
 mod page_naming;
+mod page_reuse;
 mod prompt;
 pub mod pursue;
 pub mod script_hook;

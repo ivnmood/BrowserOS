@@ -116,7 +116,7 @@ enum HandlelessStart {
 fn handleless_start_for(tool: &str, raw_args: &Value) -> HandlelessStart {
     match tool {
         "tabs" => match raw_args.get("action").and_then(Value::as_str) {
-            Some("new") | Some("close") => HandlelessStart::OpenTask,
+            Some("open") | Some("new") | Some("close") => HandlelessStart::OpenTask,
             _ => HandlelessStart::Ephemeral,
         },
         "browser_target" | MARK_SKILL_RUN_TOOL_NAME | NAME_SESSION_TOOL_NAME => {
@@ -1613,7 +1613,10 @@ impl ServerHandler for ClawMcpService {
             .map(str::trim)
             .filter(|group| !group.is_empty())
             && request.name == "tabs"
-            && raw_args.get("action").and_then(Value::as_str) == Some("new")
+            && matches!(
+                raw_args.get("action").and_then(Value::as_str),
+                Some("open" | "new")
+            )
         {
             // Legacy reconnects already carry groupId. Recover its task intent before
             // capture and mutation; a late grouping effect is too late to route safely.

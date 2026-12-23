@@ -1,6 +1,9 @@
 use crate::{
     api::mcp::{
-        dispatch::{CreatedPageCapture, ToolCall, ToolEffect, ToolEffectContext, result_page_id},
+        dispatch::{
+            CreatedPageCapture, ToolCall, ToolEffect, ToolEffectContext, result_page_created,
+            result_page_id,
+        },
         naming::{desired_group_title, is_session_group_candidate, session_client_prefix},
         timeouts::TAB_GROUP_OPERATION,
     },
@@ -45,7 +48,7 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         if context.call.identity.is_none() || context.call.browser_session.is_none() {
             return Ok(None);
         }
-        let created = if context.call.flags.new_page {
+        let created = if context.call.flags.new_page && result_page_created(context.result) {
             match result_page_id(context.result) {
                 Some(page_id) => created_page(context.call, page_id).await,
                 None => None,

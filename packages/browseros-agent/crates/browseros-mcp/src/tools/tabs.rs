@@ -15,12 +15,13 @@ macro_rules! group_recovery_guidance {
 action=\"list\" reports the tab group id of every grouped page. Record yours on \
 your first list of a task, before you need it. Ownership is per connection: every \
 remade connection starts a new session and loses it, so list before you open \
-anything on a new connection and pass that id as groupId on action=\"new\". Your \
-pages then keep going to that group instead of a second one being started for the \
-same task, and the tabs already in it read as yours again. If you no longer have \
-the id, find it in the listing: after a reconnect your tabs read as another \
-agent's, and your group is titled with your own name as <yourName>/<task>. Only \
-action=\"new\" reclaims; groupId is ignored on the other actions."
+anything on a new connection and pass that id as groupId on action=\"open\" (or \
+\"new\"). Your pages then keep going to that group instead of a second one being \
+started for the same task, and the tabs already in it read as yours again. If you \
+no longer have the id, find it in the listing: after a reconnect your tabs read as \
+another agent's, and your group is titled with your own name as <yourName>/<task>. \
+action=\"open\" reclaims and reuses that group's working tab; action=\"new\" \
+reclaims with a new tab; groupId is ignored on the other actions."
     };
 }
 
@@ -33,28 +34,38 @@ pub const GROUP_RECOVERY_GUIDANCE: &str = group_recovery_guidance!();
 /// in step with the doc comment on `TabsArgs::group_id`, which schemars turns into the text.
 pub const OWN_GROUP_FALLBACK: &str = "; omit it to use your own group.";
 
-// neo-local: the description states the close/update ownership rule the host enforces.
+// neo-local: the description states the reuse/close ownership rules the host enforces.
 const DESCRIPTION: &str = concat!(
     "\
 Manage browser tabs: list open pages (with their page ids), show the active page, \
-open a new page in the background (snapshot attached), or close one. \
-A new page is handed back once it has stopped changing, not merely once it has \
-loaded, so do not pause afterwards to let it catch up. \
-If its url cannot load, is a file download or answers with an HTTP error, the page \
+open a url in your task's working tab, open an extra tab, or close one. \
+action=\"open\" navigates the tab you were last working in, or returns the tab \
+that already shows that exact url (navigate to reload it), so a task does not pile \
+up one tab per page. \
+action=\"new\" opens a separate tab: use it only when the old page must stay \
+visible or in use beside the new one. If your task already shows that exact url, \
+action=\"new\" returns that page instead of a duplicate; pass fresh=true to force \
+a second tab. Both are handed back once the page has stopped changing, \
+not merely once it has loaded, so do not pause afterwards to let it catch up. \
+If the url cannot load, is a file download or answers with an HTTP error, the page \
 still opens and the reply says so; navigate it elsewhere or close it. \
 Use the returned page id with snapshot/act/navigate. \
+Pages opened in popup windows (window.open, OAuth/login, chat widgets) are listed and work with \
+snapshot/act/upload like any other page; use their page id instead of asking the user to move the \
+popup. \
 Closing works only on your own pages and on blank tabs in a group of \
 yours; the server refuses another agent task's or the user's page. Pass userRequested=true \
 only when the user explicitly asked you to close their tab.",
     group_recovery_guidance!()
 );
 const PROFILE_NOTE: &str = "\
-Listings and page operations include only normal windows of one regular profile: the \
-browser_target selection, or the original Default profile (directory \"Default\") when \
-none is set, whatever window is focused. OAuth/window.open popups return \
-page_out_of_scope. When the profile has no normal window, tabs new opens the page in a \
-background window the server provides, for a selected profile as well (after \
-browser_profiles load).";
+Listings and page operations include the normal and popup windows of one regular profile: the \
+browser_target selection, or the original Default profile (directory \"Default\") when none is \
+set, whatever window is focused. Popups (window.open, OAuth/login, chat windows) are listed \
+with a page id and can be read, filled and uploaded to like any page; other window types \
+return page_out_of_scope. New pages and tab groups always open in a normal window: when the \
+profile has no normal window, tabs action=\"open\" opens one in the background, for a selected \
+profile as well (after browser_profiles load).";
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -62,6 +73,7 @@ enum TabsAction {
     #[default]
     List,
     Active,
+    Open,
     New,
     Close,
 }
@@ -71,7 +83,7 @@ enum TabsAction {
 struct TabsArgs {
     #[serde(default)]
     action: TabsAction,
-    /// URL for action="new" (defaults to about:blank).
+    /// URL for action="open" or action="new" (defaults to about:blank).
     url: Option<String>,
     /// Retired: new pages always open in the background so an agent never
     /// switches the user's tab. Still accepted, and ignored, so clients that
@@ -81,8 +93,13 @@ struct TabsArgs {
     _background: Option<bool>,
     /// Page id for action="close".
     page: Option<u32>,
-    /// Tab group id for action="new". Pass the group id a previous call reported
-    /// to keep continuing work in the same group; omit it to use your own group.
+    /// For action="new": force a second tab even when your task already shows the
+    /// exact url. Without it, the existing page is returned instead of a duplicate.
+    #[serde(default)]
+    fresh: Option<bool>,
+    /// Tab group id for action="open" and action="new". Pass the group id a previous
+    /// call reported to keep continuing work in the same group. action="open" only
+    /// reuses a tab that is already in this group; omit it to use your own group.
     #[serde(default, rename = "groupId")]
     group_id: Option<String>,
     // neo-local: enforced by the host before the call reaches this handler.
@@ -132,6 +149,7 @@ fn handler<'a>(
 ) -> BoxFuture<'a, ToolExecResult<Option<ToolResult>>> {
     Box::pin(async move {
         let args: TabsArgs = parse_args(raw)?;
+        let reuse = matches!(args.action, TabsAction::Open);
         let result = match args.action {
             TabsAction::List => {
                 let pages = ctx.browser.list_pages().await?.pages;
@@ -168,25 +186,27 @@ fn handler<'a>(
                     Some(json!({ "action": "active", "page": page_json(&page) })),
                 )
             }
-            TabsAction::New => {
+            TabsAction::Open | TabsAction::New => {
                 let tab_group_id =
                     super::page_creation::tab_group_for_creation(ctx, args.group_id.clone(), None)
                         .await?;
                 let url = args.url.as_deref().unwrap_or("about:blank");
-                let opened = ctx
-                    .browser
-                    .open_page(
-                        url,
-                        NewPageOptions {
-                            // Never foreground: focus decisions belong to the user
-                            // (cockpit Watch), not to the agent.
-                            background: Some(true),
-                            window_id: None,
-                            browser_context_id: None,
-                            tab_group_id,
-                        },
-                    )
-                    .await?;
+                let opened = super::page_creation::open_page_by_policy(
+                    ctx,
+                    url,
+                    NewPageOptions {
+                        // Never foreground: focus decisions belong to the user
+                        // (cockpit Watch), not to the agent.
+                        background: Some(true),
+                        window_id: None,
+                        browser_context_id: None,
+                        tab_group_id,
+                    },
+                    reuse,
+                    args.fresh.unwrap_or(false),
+                    args.group_id.as_deref(),
+                )
+                .await?;
                 let page = opened.page;
                 // A mistyped or half-remembered group id used to be silently
                 // ignored, which produced the very outcome the group argument
@@ -208,12 +228,28 @@ fn handler<'a>(
                 }
                 // Claw-server hooks key ownership/grouping off this "page" field, so the result
                 // stays a success whatever the load did: the tab is open either way.
-                let mut data = json!({ "page": page.page_id.0 });
-                let mut opened_line = format!("opened page {}", page.page_id.0);
+                // `created` lets those hooks tell a reused tab (leave its ownership and
+                // group alone) from a new one (claim and group it).
+                let mut data = json!({
+                    "page": page.page_id.0,
+                    "created": !opened.reused,
+                    "reused": opened.reused,
+                });
+                let mut opened_line = match (opened.reused, reuse) {
+                    (true, true) => format!(
+                        "opened page {} (reused your tab; action=\"new\" with fresh=true opens a separate tab)",
+                        page.page_id.0
+                    ),
+                    (true, false) => format!(
+                        "opened page {} (already open at this url; pass fresh=true to force a separate tab)",
+                        page.page_id.0
+                    ),
+                    (false, _) => format!("opened page {} (new tab)", page.page_id.0),
+                };
                 match opened.load {
                     Some(Ok(outcome)) if outcome.download => {
                         opened_line.push_str(&format!(
-                            ". {url} is a file, so the browser downloaded it; the page stayed on about:blank."
+                            ". {url} is a file, so the browser downloaded it; the page stayed where it was."
                         ));
                         data["download"] = json!(true);
                     }
@@ -233,6 +269,46 @@ fn handler<'a>(
                     }
                     None => {}
                 }
+                // Keep the task's own tabs in front of the agent. A hard cap was the
+                // wrong tool: it blocks legitimate parallel work and does not teach the
+                // agent what it already has. Listing its pages at the moment one is
+                // created is the reminder that lets it close finished ones itself.
+                if !opened.reused
+                    && let Some(hook) = &ctx.inner_call_hook
+                {
+                    let mine = hook.task_page_ids().await;
+                    if !mine.is_empty()
+                        && let Ok(listing) = ctx.browser.list_pages().await
+                    {
+                        let mut ids = mine;
+                        ids.sort_unstable();
+                        let mut parts = Vec::new();
+                        for id in &ids {
+                            if parts.len() == 5 {
+                                break;
+                            }
+                            if let Some(found) = listing
+                                .pages
+                                .iter()
+                                .find(|candidate| candidate.page_id.0 == *id)
+                            {
+                                parts.push(format!("[{id}] {}", short_url(&found.url)));
+                            }
+                        }
+                        if !parts.is_empty() {
+                            let hidden = ids.len().saturating_sub(parts.len());
+                            opened_line.push_str(&format!(
+                                "\nYour task's other open pages: {}{}. Close the ones you no longer need with action=\"close\" (or page.close() in run).",
+                                parts.join("; "),
+                                if hidden > 0 {
+                                    format!(" (+{hidden} more)")
+                                } else {
+                                    String::new()
+                                }
+                            ));
+                        }
+                    }
+                }
                 response.text(opened_line);
                 response.data(data);
                 response.include_snapshot(page.page_id.0);
@@ -248,6 +324,16 @@ fn handler<'a>(
         };
         Ok(Some(result))
     })
+}
+
+fn short_url(url: &str) -> String {
+    const LIMIT: usize = 90;
+    if url.chars().count() <= LIMIT {
+        return url.to_string();
+    }
+    let mut shortened = url.chars().take(LIMIT - 3).collect::<String>();
+    shortened.push_str("...");
+    shortened
 }
 
 fn format_page_line(page: &browseros_core::pages::PageInfo) -> String {
@@ -295,6 +381,18 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(group_id.ends_with(super::OWN_GROUP_FALLBACK), "{group_id}");
+        Ok(())
+    }
+
+    // neo-local: an explicit new-tab request can force a duplicate of a URL the task
+    // already shows.
+    #[test]
+    fn the_schema_accepts_fresh_on_new() -> anyhow::Result<()> {
+        let schema = serde_json::to_value(super::definition().input_schema)?;
+        assert!(schema["properties"]["fresh"].is_object());
+        let args: TabsArgs = serde_json::from_value(json!({ "action": "new", "fresh": true }))?;
+        assert_eq!(args.fresh, Some(true));
+        assert!(DESCRIPTION.contains("fresh=true"));
         Ok(())
     }
 

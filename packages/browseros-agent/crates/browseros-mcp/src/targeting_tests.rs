@@ -635,6 +635,21 @@ async fn target_output_schema_preserves_full_readback_through_content_gate() -> 
         changed.structured_content,
         Some(json!({ "action": "set_window", "binding": working, "previous": initial }))
     );
+    let popup_window = call(
+        "browser_target",
+        json!({ "action": "set_window", "windowId": 30 }),
+    )
+    .await?;
+    assert_eq!(popup_window.is_error, Some(true));
+    assert!(
+        popup_window
+            .content
+            .iter()
+            .filter_map(|content| content.as_text())
+            .any(|content| content.text.contains("window_ineligible")),
+        "{:?}",
+        popup_window.content
+    );
     let get = call("browser_target", json!({})).await?;
     assert_eq!(get.is_error, Some(false));
     assert_eq!(
@@ -849,7 +864,7 @@ async fn standalone_selection_load_and_window_creation_are_separate_and_persist(
 }
 
 #[tokio::test]
-async fn granular_and_script_paths_project_normal_windows_after_global_reconciliation()
+async fn granular_and_script_paths_project_profile_windows_including_popups_after_global_reconciliation()
 -> anyhow::Result<()> {
     let connection = FixtureConnection::new();
     let session = BrowserSession::new_with_native(
@@ -862,34 +877,49 @@ async fn granular_and_script_paths_project_normal_windows_after_global_reconcili
     store.set(intent("eng")).await.map_err(anyhow::Error::msg)?;
     let ctx = ctx(session.clone(), store.clone()).await?;
     let tabs = data(call(&ctx, "tabs", json!({})).await?)?;
-    assert_eq!(tabs["pages"].as_array().map(Vec::len), Some(2));
+    // eng's two normal-window tabs and its popup; the sales tab stays hidden.
+    assert_eq!(tabs["pages"].as_array().map(Vec::len), Some(3));
     assert_eq!(session.pages.known_page_ids().await.len(), global.len());
     let windows = data(call(&ctx, "windows", json!({})).await?)?;
-    assert_eq!(windows["count"], json!(2));
+    assert_eq!(windows["count"], json!(3));
     assert!(text(&call(&ctx, "windows", json!({})).await?).contains("profile eng"));
     let run = data(call(&ctx, "run", json!({ "code": "return { direct: await browser.pages.list(), tools: await browser.windows({ action: 'list' }), raw: await browser.cdp('Target.getTargets') };" })).await?)?;
-    assert_eq!(run["value"]["direct"].as_array().map(Vec::len), Some(2));
-    assert_eq!(run["value"]["tools"]["count"], json!(2));
+    assert_eq!(run["value"]["direct"].as_array().map(Vec::len), Some(3));
+    assert_eq!(run["value"]["tools"]["count"], json!(3));
     assert_eq!(
         run["value"]["raw"]["targetInfos"].as_array().map(Vec::len),
-        Some(2)
+        Some(3)
     );
-    for tab in global
+    let popup = global
         .iter()
-        .filter(|tab| tab.tab_id.0 == 103 || tab.tab_id.0 == 201)
-    {
-        let rejected = call(
-            &ctx,
-            "evaluate_in_page",
-            json!({ "page": tab.page_id.0, "code": "return 1" }),
-        )
-        .await?;
-        assert!(rejected.is_error);
-        assert!(text(&rejected).contains("page_out_of_scope"));
-        let script = call(&ctx, "run", json!({ "code": format!("return await browser.page({}).cdp('Runtime.evaluate', '{{}}');", tab.page_id.0) })).await?;
-        assert!(script.is_error);
-        assert!(text(&script).contains("page_out_of_scope"));
-    }
+        .find(|tab| tab.tab_id.0 == 103)
+        .ok_or_else(|| anyhow::anyhow!("popup fixture tab missing"))?;
+    let popup_page = call(
+        &ctx,
+        "evaluate_in_page",
+        json!({ "page": popup.page_id.0, "code": "return 1" }),
+    )
+    .await?;
+    assert!(
+        !popup_page.is_error,
+        "popup page should be operable: {}",
+        text(&popup_page)
+    );
+    let foreign = global
+        .iter()
+        .find(|tab| tab.tab_id.0 == 201)
+        .ok_or_else(|| anyhow::anyhow!("sales fixture tab missing"))?;
+    let rejected = call(
+        &ctx,
+        "evaluate_in_page",
+        json!({ "page": foreign.page_id.0, "code": "return 1" }),
+    )
+    .await?;
+    assert!(rejected.is_error);
+    assert!(text(&rejected).contains("page_out_of_scope"));
+    let script = call(&ctx, "run", json!({ "code": format!("return await browser.page({}).cdp('Runtime.evaluate', '{{}}');", foreign.page_id.0) })).await?;
+    assert!(script.is_error);
+    assert!(text(&script).contains("page_out_of_scope"));
     assert_eq!(
         store
             .get()
@@ -1926,12 +1956,13 @@ async fn saved_binding_on_an_older_native_runs_unbound_with_one_outer_note() -> 
     use_older.store(false, Ordering::SeqCst);
     let bound = call("tabs", json!({ "action": "list" })).await?;
     assert!(note(&bound).is_empty());
+    // The bound view includes eng's normal tabs and its popup; sales stays hidden.
     assert!(
         bound
             .structured_content
             .as_ref()
             .and_then(|data| data["pages"].as_array())
-            .is_some_and(|pages| pages.len() == 2)
+            .is_some_and(|pages| pages.len() == 3)
     );
     assert!(profile_operations(&connection).len() > profile_reads);
     Ok(())

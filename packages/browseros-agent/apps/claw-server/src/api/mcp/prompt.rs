@@ -24,7 +24,7 @@ step, step-by-step debugging, or when a run script genuinely cannot express it."
 /// the profile tools, so instructions must not send agents to them.
 const PROFILE_GUIDANCE: &str = r#"Every call works in one regular profile. With no browser_target selection it is
 the browser's original Default profile (directory "Default"), whatever window is
-focused; tabs new opens a background window when the profile has none. Choose
+focused; tabs action="open" opens a background window when the profile has none. Choose
 another profile once for the task when needed:
 - browser_profiles action="list" discovers saved regular profiles; action="load"
   loads an existing profile. Loading neither binds the task nor opens a window.
@@ -35,7 +35,7 @@ another profile once for the task when needed:
   action="clear" returns the task to Default.
 - Window CRUD stays in windows. If the selected profile has no normal window,
   load it with browser_profiles, select it with browser_target action="set", then
-  just call tabs action="new"; the server provides a background window. Binding itself never loads, creates or closes profiles/windows.
+  just call tabs action="open"; the server provides a background window. Binding itself never loads, creates or closes profiles/windows.
 The binding persists through task handles and known reconnects. All browser
 operations, including a whole run, capture it once; rebind between calls, never
 inside run. A stale profile or closed strict pin requires explicit recovery and
@@ -43,11 +43,20 @@ never redirects to the focused profile; default_profile_unavailable needs
 browser_target set."#;
 
 const SHARED_BROWSER_GUIDANCE: &str = r#"Shared with other agents:
-- Open your own tab with tabs action="new". You may also work in the user's tabs
-  and other agents' tabs; tabs action="list" shows yours vs other agents' vs the
-  user's, and a result tells you when the page is not yours.
+- Work in your own tab with tabs action="open": it reuses your task's working tab
+  and navigates it, so one task does not leave one tab per page. Use action="new"
+  only when the old page must stay open beside the new one. If your task already
+  shows that exact url, action="new" returns that page instead of a duplicate;
+  pass fresh=true to force a second tab. Close pages you no longer need. You may
+  also work in the user's tabs and other agents' tabs; tabs action="list" shows
+  yours vs other agents' vs the user's, and a result tells you when the page is
+  not yours.
 - A tab that is not yours is still someone's. Leave it as you found it unless the
   user asked you to change it, and prefer your own tab for anything exploratory.
+- Popup windows opened by a link or login (window.open, target=_blank, OAuth) are
+  listed by tabs action="list" with a page id and work with snapshot/act/upload
+  like any tab. Use that page id; do not ask the user to move a popup into the
+  main window.
 - Continuing a task after a remade connection: list before you open. Every
   uncorrelated connection starts a new session, so on
   the FIRST tabs call of a connection, run tabs action="list" before opening
@@ -55,14 +64,15 @@ const SHARED_BROWSER_GUIDANCE: &str = r#"Shared with other agents:
   section, including the tabs that now read as another agent's: after a
   reconnect, yours are among those. Group titles use <client>/<task>; the client
   prefix is shared, so identify your task and group id. Pass its id as groupId
-  on tabs action="new" and your pages keep going to that group. A known group
-  recovers its task binding before creation; existing tabs keep their actual
+  on tabs action="open" and your pages keep going to that group, reusing its
+  working tab. A known group recovers its task binding before the open;
+  existing tabs keep their actual
   ownership, instead of being left behind while a
   second group starts. Record
   the id when you first see it so you can skip the lookup later. Only you know
   which task you are continuing, so only you can say.
-- Preserve useful pages: leave anything the user may want to inspect open
-  when the task ends, unless a tool reply asks you to close your task's tab group.
+- Keep the tab strip clean: close pages you no longer need as you work, and at
+  the end leave only the page or pages that show the result, unless a tool reply asks you to close your task's tab group. Do not leave one tab per step. Leave the user's tabs as they are.
 - If your tools offer agentName, it is an optional fallback for your client
   application: "claude", "codex", "cursor", "opencode", "antigravity", "vscode",
   or "zed". For another application, use its short product name. Put your task
@@ -87,9 +97,9 @@ Core loop: snapshot -> act -> verify.
   re-snapshot before reusing them.
 - Still loading? wait for="text"/"selector" on something you expect, not a
   bare time wait.
-- Readiness is handled for you: tabs action="new", navigate and a page-changing
-  evaluate_in_page all return once the page has stopped changing, not merely
-  once it has loaded. Never pause afterwards to let a page catch up.
+- Readiness is handled for you: tabs action="open"/"new", navigate and a
+  page-changing evaluate_in_page all return once the page has stopped changing,
+  not merely once it has loaded. Never pause afterwards to let a page catch up.
 
 Reading and output:
 - read extracts the page as markdown; grep searches it without a full dump.
@@ -106,15 +116,21 @@ Reading and output:
 run first, granular tools as the fallback. Compose anything multi-step inside one
 run script rather than chaining granular calls. Inside run, everything that needs
 a page hangs off a page handle: const page = await browser.open(url), or
-browser.page(id) for an id you already have. Page actions address a snapshot ref
-like "e12", never a CSS selector. Read pages with page.read(), page.snapshot()
-and page.grep(), which run no script in the page. evaluate_in_page
-(page.evaluateInPage inside run) runs your own script inside the page, where page
-scripts can watch it: only when the user explicitly asks to run code in the page
-or the other tools cannot answer.
+browser.page(id) for an id you already have. browser.open reuses your task's
+working tab (or the tab already showing that url) and only creates one when the
+task has none; browser.pages.newPage(url) asks for a tab that stays open, and
+returns the page already showing that exact url instead of duplicating it
+(pass { fresh: true } for a second tab at the same url). Page
+actions address a snapshot ref like "e12", never a CSS selector. Read pages with
+page.read(), page.snapshot() and page.grep(), which run no script in the page.
+evaluate_in_page (page.evaluateInPage inside run) runs your own script inside the
+page, where page scripts can watch it: only when the user explicitly asks to run
+code in the page or the other tools cannot answer.
 
-Parallelize when it helps: independent subtasks get their own tabs — at most
-5 at a time unless the user asks for more.
+Parallelize when it helps: independent subtasks get their own tabs with
+browser.pages.newPage, then close the batch with page.close() once it is read;
+leaving tabs open is what fills the window. The server hands back a page that
+already shows the exact url rather than making a duplicate.
 
 Reuse what already works. A run's result may include helpersAvailable: saved
 helpers for the hosts your tabs are on, each with an ageDays freshness signal, a
@@ -149,7 +165,7 @@ default. A call that fails with "Session not found" (HTTP 404) means your MCP
 client's session with BrowserOS neo expired after sitting idle (24 hours by
 default). Starting a new session is your client's job, not yours. Once it has
 reconnected, retry the call once, then run tabs action="list" and pass your
-groupId on tabs action="new"."#;
+groupId on tabs action="open"."#;
 
 const HUMAN_HELP_GUIDANCE: &str = r#"Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
@@ -180,7 +196,7 @@ const PURSUE_FIRST: &str = "Pick the tool by the path, not the goal. If reaching
 // paragraphs are.
 const NEO_LOCAL_RULES_HEADING: &str = "Rules on this computer (neo-local):";
 const NEO_LOCAL_PROFILE_RULE: &str = r#"- Work is the default profile. Use Personal only for a personal task or when the user says so, and then run browser_target action="set" name="Personal" before your first page call. browser_profiles action="load" only loads a profile; it does not select it."#;
-const NEO_LOCAL_WINDOW_RULE: &str = r#"- Do not create windows. tabs action="new" opens your page in the user's window, in your own tab group. If the profile has no window of the user's, the server opens a background window for you."#;
+const NEO_LOCAL_WINDOW_RULE: &str = r#"- Do not create windows. tabs action="open" opens your page in the user's window, in your own tab group, reusing your working tab. If the profile has no window of the user's, the server opens a background window for you."#;
 const NEO_LOCAL_SESSION_RULE: &str = "- Pass the session handle from every result on every later call. Without it you become a new task with a new tab group.";
 const NEO_LOCAL_RENDER_RULE: &str = "- Do not change how a page renders on a tab the user can see: no Emulation.setDeviceMetricsOverride, no zoom. Use screenshot size to get a smaller image.";
 const NEO_LOCAL_HELP_RULE: &str = "- For a CAPTCHA, a login or an MFA step, call request_human_help. The server brings your tab to the front.";
@@ -252,8 +268,9 @@ pub(super) const RECONNECT_GROUP_GUIDANCE: &str = r#"anything. It reports the ta
   section, including the tabs that now read as another agent's: after a
   reconnect, yours are among those. Group titles use <client>/<task>; the client
   prefix is shared, so identify your task and group id. Pass its id as groupId
-  on tabs action="new" and your pages keep going to that group. A known group
-  recovers its task binding before creation; existing tabs keep their actual
+  on tabs action="open" and your pages keep going to that group, reusing its
+  working tab. A known group recovers its task binding before the open;
+  existing tabs keep their actual
   ownership, instead of being left behind while a
   second group starts. Record
   the id when you first see it so you can skip the lookup later."#;

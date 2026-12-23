@@ -200,8 +200,10 @@ impl CapturedScope {
             .as_ref()
             .ok_or_else(|| TargetError::ProfileNotLoaded(self.profile.browser_profile_id.clone()))
     }
+    /// A task sees its profile's normal windows and popups (window.open/OAuth/login). A
+    /// strict pin still restricts the task to the single normal window it names.
     fn window_matches(&self, window: &NativeWindow) -> bool {
-        eligible(window, &self.profile)
+        admitted_window(window, &self.profile)
             && self.pin().is_none_or(|pin| pin.0 == window.info.window_id)
     }
     fn page_matches(&self, page: &PageInfo, windows: &[NativeWindow]) -> bool {
@@ -226,11 +228,22 @@ impl CapturedScope {
     }
 }
 
-fn eligible(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
-    window.raw["windowType"] == "normal"
+/// Windows a task may see and operate on: the profile's normal windows and popups. Popups
+/// are real windows a page opens with window.open or a target=_blank link, so the agent can
+/// keep working in them (login, chat, upload) instead of losing the tab. App windows, DevTools
+/// and picture-in-picture stay out of task scope.
+fn admitted_window(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
+    matches!(window.raw["windowType"].as_str(), Some("normal" | "popup"))
         && window.meta.browser_profile_id.as_ref() == Some(&profile.browser_profile_id)
         && profile.browser_context_id.is_some()
         && window.meta.live_browser_context_id == profile.browser_context_id
+}
+
+/// Normal windows are where tasks may place new tabs and tab groups, and the only windows a
+/// `browser_target set_window` selection may name. A popup has no tab strip to manage, so it
+/// is visible and operable but never a placement target.
+fn placeable_window(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
+    window.raw["windowType"] == "normal" && admitted_window(window, profile)
 }
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, CoreError> {
     serde_json::from_value(value).map_err(|err| CoreError::Message(err.to_string()))
@@ -782,7 +795,7 @@ impl BrowserView {
             {
                 return Err(TargetError::WindowIneligible(selection.id()).into());
             }
-            if !eligible(native, &profile) {
+            if !placeable_window(native, &profile) {
                 return Err(TargetError::WindowOutOfScope(selection.id()).into());
             }
         }
@@ -906,20 +919,20 @@ impl BrowserView {
             })
             .ok_or_else(|| TargetError::ProfileGone(binding.intent.browser_profile_id.clone()))?;
         let windows = self.read_windows_with_epoch(Some(guard)).await?;
-        let eligible = windows
+        let candidates = windows
             .iter()
-            .filter(|window| eligible(window, &profile))
+            .filter(|window| placeable_window(window, &profile))
             .collect::<Vec<_>>();
         let selected = match binding.intent.window {
             Some(WindowSelection::Pinned { window_id }) => Some(
-                eligible
+                candidates
                     .iter()
                     .find(|window| window.info.window_id == window_id.0)
                     .ok_or(TargetError::PinnedWindowClosed(window_id))?
                     .info
                     .window_id,
             ),
-            Some(WindowSelection::Working { window_id }) => eligible
+            Some(WindowSelection::Working { window_id }) => candidates
                 .iter()
                 .find(|window| window.info.window_id == window_id.0)
                 .map(|window| window.info.window_id),
@@ -927,12 +940,12 @@ impl BrowserView {
         };
         let placement_window = selected
             .or_else(|| {
-                eligible
+                candidates
                     .iter()
                     .find(|window| window.info.is_active)
                     .map(|window| window.info.window_id)
             })
-            .or_else(|| eligible.iter().map(|window| window.info.window_id).max())
+            .or_else(|| candidates.iter().map(|window| window.info.window_id).max())
             .map(WindowId);
         if epoch != self.session.connection().connection_epoch() || !self.session.is_connected() {
             return Err(TargetError::ProfileGone(binding.intent.browser_profile_id.clone()).into());
@@ -964,7 +977,7 @@ impl BrowserView {
         let windows = match (&profile, self.read_windows().await) {
             (Some(profile), Ok(windows)) => windows
                 .into_iter()
-                .filter(|window| eligible(window, profile))
+                .filter(|window| placeable_window(window, profile))
                 .map(|window| WindowId(window.info.window_id))
                 .collect(),
             (_, Err(err)) => {
@@ -1058,6 +1071,7 @@ impl BrowserView {
         }
         Ok(())
     }
+    /// A window this view admits for page operations: normal or popup, within any strict pin.
     async fn validate_window(&self, id: WindowId) -> Result<(), CoreError> {
         if let Some(live) = self.validate_live().await? {
             live.scope.context()?;
@@ -1066,6 +1080,21 @@ impl BrowserView {
                 .iter()
                 .any(|window| window.info.window_id == id.0 && live.scope.window_matches(window))
             {
+                return Err(TargetError::WindowOutOfScope(id).into());
+            }
+        }
+        Ok(())
+    }
+    /// A normal window this view may place new tabs or groups in. Popups are admitted for
+    /// reading and acting, but never as a creation target.
+    async fn validate_placeable_window(&self, id: WindowId) -> Result<(), CoreError> {
+        if let Some(live) = self.validate_live().await? {
+            live.scope.context()?;
+            if !live.windows.iter().any(|window| {
+                window.info.window_id == id.0
+                    && window.raw["windowType"] == "normal"
+                    && live.scope.window_matches(window)
+            }) {
                 return Err(TargetError::WindowOutOfScope(id).into());
             }
         }
@@ -1472,7 +1501,7 @@ impl BrowserView {
             // gets the host's agent window, or `no_profile_window`.
             None => self.create_default_window().await?,
         };
-        self.validate_window(window).await?;
+        self.validate_placeable_window(window).await?;
         if let Some(group) = &opts.tab_group_id {
             self.validate_group(group, Some(window)).await?;
         }
@@ -1595,7 +1624,7 @@ impl BrowserView {
     pub(super) async fn create_default_window(&self) -> Result<WindowId, CoreError> {
         let mut opened = self.default_window.lock().await;
         if let Some(window) = *opened
-            && self.validate_window(window).await.is_ok()
+            && self.validate_placeable_window(window).await.is_ok()
         {
             return Ok(window);
         }
@@ -1740,7 +1769,11 @@ impl BrowserView {
         let Some(window) = provider.window_for_profile(context.as_str()).await else {
             return Ok(None);
         };
-        Ok(self.validate_window(window).await.ok().map(|()| window))
+        Ok(self
+            .validate_placeable_window(window)
+            .await
+            .ok()
+            .map(|()| window))
     }
     // neo-local
     /// Refuses a front move on a window the host made for agents.

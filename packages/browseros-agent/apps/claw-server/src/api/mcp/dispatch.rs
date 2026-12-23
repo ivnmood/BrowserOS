@@ -125,7 +125,7 @@ impl ToolCall {
                 .and_then(Value::as_str)
                 .unwrap_or("list")
             {
-                "new" => ToolFlags {
+                "new" | "open" => ToolFlags {
                     new_page: true,
                     ..ToolFlags::default()
                 },
@@ -272,6 +272,12 @@ const EFFECTS: &[NamedToolEffect] = &[
     NamedToolEffect {
         name: "ownership-claims",
         run: effects::ownership_claims::apply,
+    },
+    NamedToolEffect {
+        // Creation has already pointed ownership at the new tab; this covers the
+        // page-scoped granular tools, whose result names the page they acted on.
+        name: "working-page",
+        run: effects::working_page::apply,
     },
     NamedToolEffect {
         name: "tabs-list-view",
@@ -535,8 +541,19 @@ async fn execute_with_cancellation(call: &ToolCall) -> DispatchExecution {
         // The captured view reaches every browser primitive. Output handlers declare
         // no browser dependency and never construct a view or load page helpers.
         let is_script = ARBITRARY_SCRIPT_TOOLS.contains(&call.tool().name);
+        // `tabs` page-opening actions need the host's page policy even though they are
+        // granular calls. The hook never reaches script-only paths; it answers "may this
+        // open continue in an existing tab?" and "does this task already show the exact
+        // url?" for explicit new tabs. `tabs action="new"` must ask even though it does
+        // not navigate an existing tab.
+        let uses_page_policy = is_script
+            || (call.tool().name == "tabs"
+                && matches!(
+                    call.raw_args.get("action").and_then(Value::as_str),
+                    Some("open" | "new")
+                ));
         let inner_call_hook: Option<Arc<dyn browseros_mcp::InnerCallHook>> =
-            if is_script && call.identity.is_some() {
+            if uses_page_policy && call.identity.is_some() {
                 Some(
                     Arc::new(crate::api::mcp::script_hook::ScriptInnerCallHook::new(
                         call.clone(),
@@ -714,6 +731,23 @@ pub fn page_id(call: &ToolCall, result: &ToolResult) -> Option<PageId> {
         .map(PageId)
 }
 
+/// Whether a successful page-opening result actually created a tab.
+///
+/// `tabs action="open"` reports `created: false` when it reused the task's working tab.
+/// That result must not be claimed again, grouped, or counted as a child tab; creation
+/// effects read this instead of assuming every `new_page` dispatch made one. A result
+/// without the field comes from `tabs action="new"` or an older client, where the tab is
+/// always new.
+#[must_use]
+pub fn result_page_created(result: &ToolResult) -> bool {
+    result
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.get("created"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 pub(crate) fn dispatch_error_text(result: &ToolResult) -> Option<String> {
     result.content.iter().find_map(|block| match block {
         ContentBlock::Text(text) => Some(text.text.chars().take(DISPATCH_ERROR_TEXT_MAX).collect()),
@@ -793,6 +827,59 @@ mod tests {
             .await
             .and_then(|page| page.group_id);
         Ok((call, group))
+    }
+
+    /// The dispatcher must pass the host policy to an `open` call; without the hook the
+    /// handler would silently fall back to creating a tab.
+    #[tokio::test]
+    async fn tabs_open_reuses_an_owned_tab_through_the_full_dispatch_pipeline() -> anyhow::Result<()>
+    {
+        use crate::api::mcp::test_support::{ProfileConnection, current_session};
+        let native = ProfileConnection::new().with_default_profile();
+        let browser = current_session(native.clone());
+        let page = browser
+            .pages
+            .list()
+            .await?
+            .into_iter()
+            .find(|page| page.url == "https://synthetic.test/104")
+            .ok_or_else(|| anyhow::anyhow!("synthetic page 104 missing"))?
+            .page_id;
+        let mut call = crate::api::mcp::test_support::tool_call(
+            "tabs",
+            json!({ "action": "open", "url": "https://synthetic.test/104" }),
+        )
+        .await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::capture(browser.clone(), None, None).await);
+        let identity = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?;
+        call.state
+            .sessions
+            .ownership()
+            .claim_page(identity.ownership_key.clone(), page.clone())
+            .await;
+
+        let result = dispatch_tool_call(call).await?;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let structured = result
+            .structured_content
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("structured content"))?;
+        assert_eq!(structured["page"], json!(page.0));
+        assert_eq!(structured["created"], json!(false));
+        assert!(
+            !native
+                .calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|(method, _)| method == "Browser.createTab"),
+            "a reused open must not create a tab"
+        );
+        Ok(())
     }
 
     /// The behaviour, not the mode, decides grouping: explicit leaves `tabs new` and a script's
@@ -2435,6 +2522,7 @@ mod tests {
             effect_names,
             [
                 "ownership-claims",
+                "working-page",
                 "tabs-list-view",
                 "tab-activity",
                 "tab-groups",

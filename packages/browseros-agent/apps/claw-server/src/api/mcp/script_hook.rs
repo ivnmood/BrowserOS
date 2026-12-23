@@ -107,6 +107,15 @@ impl InnerCallHook for ScriptInnerCallHook {
             let Some(identity) = self.identity() else {
                 return Ok(());
             };
+            // Every primitive that addresses a page makes it the tab this task is
+            // working in, so the next `browser.open` continues there instead of
+            // opening a new tab beside it.
+            self.call
+                .state
+                .sessions
+                .ownership()
+                .set_working_page(identity.ownership_key.clone(), PageId(page))
+                .await;
             // Ownership is a label, not a permission, so nothing is refused here.
             //
             // This hook used to reject any page owned by another conversation, which
@@ -200,6 +209,80 @@ impl InnerCallHook for ScriptInnerCallHook {
                 }
                 _ => Ok(()),
             }
+        })
+    }
+
+    // neo-local: the host answers "may this open continue in an existing tab?" here.
+    fn reusable_page<'a>(
+        &'a self,
+        url: &'a str,
+        group_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<u32>> {
+        Box::pin(async move {
+            let (Some(identity), Some(view)) = (self.identity(), self.call.view.as_ref()) else {
+                return None;
+            };
+            super::page_reuse::reusable_page(
+                &self.call.state,
+                identity,
+                view,
+                self.call.default_tab_group_id.as_deref(),
+                group_id,
+                url,
+            )
+            .await
+        })
+    }
+
+    // neo-local: an explicit new-tab request asks here for a page that already shows
+    // the requested url. That is the task's memory of its own tabs: the agent gets the
+    // page it forgot it had instead of a duplicate. `fresh: true` skips this.
+    fn reusable_page_for_new_tab<'a>(
+        &'a self,
+        url: &'a str,
+        group_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<u32>> {
+        Box::pin(async move {
+            let (Some(identity), Some(view)) = (self.identity(), self.call.view.as_ref()) else {
+                return None;
+            };
+            super::page_reuse::exact_page_for_new_tab(
+                &self.call.state,
+                identity,
+                view,
+                self.call.default_tab_group_id.as_deref(),
+                group_id,
+                url,
+            )
+            .await
+        })
+    }
+
+    fn task_page_ids<'a>(&'a self) -> BoxFuture<'a, Vec<u32>> {
+        Box::pin(async move {
+            let Some(identity) = self.identity() else {
+                return Vec::new();
+            };
+            self.call
+                .state
+                .sessions
+                .ownership()
+                .owned_pages(&identity.ownership_key)
+                .await
+                .into_iter()
+                .map(|page| page.0)
+                .collect()
+        })
+    }
+
+    fn finish_page_reuse<'a>(&'a self, page: u32) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.call
+                .state
+                .sessions
+                .ownership()
+                .finish_reuse(&PageId(page))
+                .await;
         })
     }
 
@@ -474,7 +557,7 @@ impl InnerCallHook for ScriptInnerCallHook {
 const DEVICE_METRICS_REFUSAL: &str = "Emulation.setDeviceMetricsOverride is disabled on this computer: it changes the page on the user's screen. Use screenshot size for a smaller image.";
 
 // neo-local: the raw CDP window creation a desktop server refuses inside `run`.
-const CREATE_WINDOW_REFUSAL: &str = "Browser.createWindow is refused on this computer: do not create windows. Open your page with tabs action=\"new\" (or browser.open in run); it goes to the user's window in your own tab group.";
+const CREATE_WINDOW_REFUSAL: &str = "Browser.createWindow is refused on this computer: do not create windows. Open your page with tabs action=\"open\" (or browser.open in run); it goes to the user's window in your own tab group.";
 
 // neo-local
 fn is_device_metrics_override(method: &str) -> bool {
@@ -946,6 +1029,42 @@ mod tests {
             );
             assert!(hook_for(&hosted).before_raw_cdp(method).await.is_ok());
         }
+        Ok(())
+    }
+
+    // neo-local
+    #[tokio::test]
+    async fn a_script_open_reuses_its_working_tab_and_leases_it() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::ProfileConnection;
+        use browseros_core::{PageId, target::BrowserView};
+        let native = ProfileConnection::new();
+        let browser = BrowserSession::new(native.clone(), BrowserSessionHooks::default());
+        browser.pages.list().await?;
+        let mut call = tool_call("run", json!({"code":"return 1"})).await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::unbound(browser.clone(), None));
+        let identity = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?;
+        let ownership = call.state.sessions.ownership();
+        ownership
+            .claim_page(identity.ownership_key.clone(), PageId(1))
+            .await;
+
+        let hook = hook_for(&call);
+        // Tab 101 is active, so only an exact URL match may take it; that is the
+        // common "open the page I am already on" case.
+        assert_eq!(
+            hook.reusable_page("https://synthetic.test/101", None).await,
+            Some(1)
+        );
+        assert!(
+            !ownership.try_begin_reuse(&PageId(1)).await,
+            "the hook must lease the tab it returns"
+        );
+        hook.finish_page_reuse(1).await;
+        assert!(ownership.try_begin_reuse(&PageId(1)).await);
         Ok(())
     }
 

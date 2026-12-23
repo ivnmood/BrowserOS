@@ -1172,7 +1172,7 @@ async fn service_capabilities_and_instructions_match_contract() {
     );
     let instructions = info.instructions.unwrap_or_default();
     // Load-bearing norms: dropping one fails here; rewording elsewhere stays free.
-    assert!(instructions.contains("tabs action=\"new\""));
+    assert!(instructions.contains("tabs action=\"open\""));
     assert!(instructions.contains("at most 5"));
     assert!(instructions.contains("Reach for run first"));
     assert!(
@@ -1640,6 +1640,262 @@ async fn tabs_new_opens_on_blank_and_navigates_before_its_snapshot() {
     );
 }
 
+struct ReusePage {
+    page: u32,
+    leases_finished: AtomicU64,
+}
+
+impl crate::framework::InnerCallHook for ReusePage {
+    fn authorize<'a>(&'a self, _page: Option<u32>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reusable_page<'a>(
+        &'a self,
+        _url: &'a str,
+        _group_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<u32>> {
+        let page = self.page;
+        Box::pin(async move { Some(page) })
+    }
+
+    fn finish_page_reuse<'a>(&'a self, _page: u32) -> BoxFuture<'a, ()> {
+        self.leases_finished.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {})
+    }
+
+    fn record<'a>(&'a self, _record: crate::framework::InnerCallRecord<'a>) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_page_created<'a>(&'a self, _page_id: u32) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn tabs_open_reuses_the_host_tab_without_creating_one() -> anyhow::Result<()> {
+    let (mut ctx, connection, page) = harness_ctx().await;
+    let hook = Arc::new(ReusePage {
+        page,
+        leases_finished: AtomicU64::new(0),
+    });
+    ctx.inner_call_hook = Some(hook.clone());
+
+    let result = execute_tool(
+        &tool_by_name("tabs"),
+        json!({ "action": "open", "url": "https://reused.example/" }),
+        &ctx,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    assert!(!result.is_error, "{}", result_text(&result));
+    assert!(result_text(&result).contains("reused your tab"));
+    assert_eq!(data_field(&result, "page"), Some(json!(page)));
+    assert_eq!(data_field(&result, "created"), Some(json!(false)));
+    assert_eq!(data_field(&result, "reused"), Some(json!(true)));
+    assert!(
+        !connection
+            .calls()
+            .iter()
+            .any(|call| call.method == "Browser.createTab"),
+        "tabs open must not create a tab when the host leases one"
+    );
+    assert_eq!(hook.leases_finished.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tabs_open_creates_when_the_leased_page_vanished() -> anyhow::Result<()> {
+    let (mut ctx, connection, _page) = harness_ctx().await;
+    let hook = Arc::new(ReusePage {
+        // The host leased a tab that closed before the navigation began.
+        page: 999,
+        leases_finished: AtomicU64::new(0),
+    });
+    ctx.inner_call_hook = Some(hook.clone());
+
+    let result = execute_tool(
+        &tool_by_name("tabs"),
+        json!({ "action": "open", "url": "https://fallback.example/" }),
+        &ctx,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    assert!(!result.is_error, "{}", result_text(&result));
+    assert_eq!(data_field(&result, "created"), Some(json!(true)));
+    assert_eq!(data_field(&result, "reused"), Some(json!(false)));
+    assert!(
+        connection
+            .calls()
+            .iter()
+            .any(|call| call.method == "Browser.createTab"),
+        "a vanished lease must fall back to creating a page"
+    );
+    assert_eq!(
+        hook.leases_finished.load(Ordering::Relaxed),
+        1,
+        "the lease must be released even when the page disappeared"
+    );
+    Ok(())
+}
+
+struct RecallPage {
+    page: u32,
+    memory: Vec<u32>,
+    leases_finished: AtomicU64,
+}
+
+impl crate::framework::InnerCallHook for RecallPage {
+    fn authorize<'a>(&'a self, _page: Option<u32>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reusable_page_for_new_tab<'a>(
+        &'a self,
+        _url: &'a str,
+        _group_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<u32>> {
+        let page = self.page;
+        Box::pin(async move { Some(page) })
+    }
+
+    fn finish_page_reuse<'a>(&'a self, _page: u32) -> BoxFuture<'a, ()> {
+        self.leases_finished.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {})
+    }
+
+    fn task_page_ids<'a>(&'a self) -> BoxFuture<'a, Vec<u32>> {
+        let memory = self.memory.clone();
+        Box::pin(async move { memory })
+    }
+
+    fn record<'a>(&'a self, _record: crate::framework::InnerCallRecord<'a>) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_page_created<'a>(&'a self, _page_id: u32) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn tabs_new_returns_the_task_page_that_already_shows_the_url() -> anyhow::Result<()> {
+    let (mut ctx, connection, page) = harness_ctx().await;
+    let hook = Arc::new(RecallPage {
+        page,
+        memory: Vec::new(),
+        leases_finished: AtomicU64::new(0),
+    });
+    ctx.inner_call_hook = Some(hook.clone());
+
+    let result = execute_tool(
+        &tool_by_name("tabs"),
+        json!({ "action": "new", "url": "https://example.test/" }),
+        &ctx,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    assert!(!result.is_error, "{}", result_text(&result));
+    assert!(result_text(&result).contains("already open at this url"));
+    assert_eq!(data_field(&result, "page"), Some(json!(page)));
+    assert_eq!(data_field(&result, "created"), Some(json!(false)));
+    assert_eq!(data_field(&result, "reused"), Some(json!(true)));
+    assert!(
+        !connection
+            .calls()
+            .iter()
+            .any(|call| call.method == "Browser.createTab"),
+        "tabs new must return the existing page instead of duplicating it"
+    );
+    assert_eq!(hook.leases_finished.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tabs_new_fresh_skips_the_exact_page_recall() -> anyhow::Result<()> {
+    let (mut ctx, connection, page) = harness_ctx().await;
+    let hook = Arc::new(RecallPage {
+        page,
+        memory: Vec::new(),
+        leases_finished: AtomicU64::new(0),
+    });
+    ctx.inner_call_hook = Some(hook.clone());
+
+    let result = execute_tool(
+        &tool_by_name("tabs"),
+        json!({ "action": "new", "url": "https://example.test/", "fresh": true }),
+        &ctx,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    assert!(!result.is_error, "{}", result_text(&result));
+    assert_eq!(data_field(&result, "created"), Some(json!(true)));
+    assert_eq!(data_field(&result, "reused"), Some(json!(false)));
+    assert!(
+        connection
+            .calls()
+            .iter()
+            .any(|call| call.method == "Browser.createTab"),
+        "fresh: true must create the requested tab"
+    );
+    assert_eq!(hook.leases_finished.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tabs_new_lists_the_tasks_other_open_pages() -> anyhow::Result<()> {
+    let (mut ctx, _connection, page) = harness_ctx().await;
+    ctx.inner_call_hook = Some(Arc::new(RecallPage {
+        // The host has no exact match, so the call creates; page 1 is the task's
+        // other tab and is still open.
+        page,
+        memory: vec![page],
+        leases_finished: AtomicU64::new(0),
+    }));
+
+    let result = execute_tool(
+        &tool_by_name("tabs"),
+        json!({ "action": "new", "url": "https://next.example/" }),
+        &ctx,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    let text = result_text(&result);
+    assert!(text.contains("other open pages"), "{text}");
+    assert!(text.contains(&format!("[{page}]")), "{text}");
+    assert!(text.contains("Close the ones you no longer need"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn tabs_new_ignores_the_reuse_policy() -> anyhow::Result<()> {
+    let (mut ctx, connection, page) = harness_ctx().await;
+    ctx.inner_call_hook = Some(Arc::new(ReusePage {
+        page,
+        leases_finished: AtomicU64::new(0),
+    }));
+
+    let result = execute_tool(
+        &tool_by_name("tabs"),
+        json!({ "action": "new", "url": "https://fresh.example/" }),
+        &ctx,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    assert!(!result.is_error, "{}", result_text(&result));
+    assert_eq!(data_field(&result, "created"), Some(json!(true)));
+    assert_eq!(data_field(&result, "reused"), Some(json!(false)));
+    assert!(
+        connection
+            .calls()
+            .iter()
+            .any(|call| call.method == "Browser.createTab"),
+        "tabs new must still create a tab"
+    );
+    Ok(())
+}
+
 async fn tabs_new(ctx: &ToolCtx, url: &str) -> crate::framework::ToolResult {
     execute_tool(
         &tool_by_name("tabs"),
@@ -1706,7 +1962,7 @@ async fn tabs_new_reports_an_http_error_status() {
     let result = tabs_new(&ctx, "https://example.test/missing").await;
     assert!(!result.is_error, "{}", result_text(&result));
     assert!(
-        result_text(&result).contains("opened page 2 (HTTP 404)"),
+        result_text(&result).contains("opened page 2 (new tab) (HTTP 404)"),
         "{}",
         result_text(&result)
     );

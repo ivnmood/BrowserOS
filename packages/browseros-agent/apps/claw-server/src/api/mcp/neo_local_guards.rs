@@ -40,7 +40,7 @@ pub(super) const MISSING_SESSION_NOTE: &str = "This call has no session handle, 
 pub(super) fn is_page_creating(tool: &str, args: &Value) -> bool {
     let action = args.get("action").and_then(Value::as_str);
     match tool {
-        "tabs" => action == Some("new"),
+        "tabs" => matches!(action, Some("open" | "new")),
         "windows" => action == Some("create"),
         _ => false,
     }
@@ -207,11 +207,11 @@ pub(super) fn close_refusal_text(subject: &str, whose: Whose, group: Option<&str
     if whose == Whose::AnotherTask {
         if let Some(group) = group {
             text.push_str(&format!(
-                "If this group is yours from before a reconnect, pass groupId=\"{group}\" on tabs action=\"new\" first to rejoin it, then retry. "
+                "If this group is yours from before a reconnect, pass groupId=\"{group}\" on tabs action=\"open\" first to rejoin it, then retry. "
             ));
         } else {
             text.push_str(
-                "If it is yours from before a reconnect, rejoin your group with groupId on tabs action=\"new\" first, then retry. ",
+                "If it is yours from before a reconnect, rejoin your group with groupId on tabs action=\"open\" first, then retry. ",
             );
         }
     }
@@ -386,12 +386,13 @@ async fn page_whose(
     page: u32,
 ) -> Option<(Whose, Option<String>)> {
     let page_id = browseros_core::PageId(page);
-    let owner = state.sessions.owner_of_page(&page_id).await;
+    let mut owner = state.sessions.owner_of_page(&page_id).await;
     if owner.as_ref() == Some(session.convo_id()) {
         return Some((Whose::Mine, None));
     }
-    let info = match state.browser.session().await {
-        Some(browser) => browser.pages.get_info(page_id).await,
+    let browser = state.browser.session().await;
+    let info = match browser.as_ref() {
+        Some(browser) => browser.pages.get_info(page_id.clone()).await,
         None => None,
     };
     let Some(info) = info else {
@@ -399,6 +400,12 @@ async fn page_whose(
         // for the tool to report.
         return owner.map(|_| (Whose::AnotherTask, None));
     };
+    if owner.is_none()
+        && let Some(browser) = &browser
+    {
+        super::effects::tabs_list_view::adopt_inherited_page_owner(state, browser, &info).await;
+        owner = state.sessions.owner_of_page(&page_id).await;
+    }
     let whose = resolve_page(
         state,
         sessions,
@@ -667,7 +674,7 @@ mod tests {
     fn refusal_text_says_whose_and_what_to_do() {
         let other = close_refusal_text("tab group g1", Whose::AnotherTask, Some("g1"));
         assert!(other.contains("another agent task"));
-        assert!(other.contains("groupId=\"g1\" on tabs action=\"new\""));
+        assert!(other.contains("groupId=\"g1\" on tabs action=\"open\""));
         assert!(other.contains("userRequested=true"));
         let user = close_refusal_text("page 3", Whose::User, None);
         assert!(user.contains("the user"));
@@ -763,6 +770,66 @@ mod tests {
             close_refusal(&state, &mine, "tab_groups", &args)
                 .await
                 .is_some()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tabs_close_allows_an_inherited_popup_owner_without_a_prior_list() -> anyhow::Result<()>
+    {
+        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        let call = tool_call("tabs", json!({})).await?;
+        let mine = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+            .session
+            .clone();
+        let transport = ProfileConnection::new();
+        let browser = browseros_core::BrowserSession::new(
+            transport,
+            browseros_core::BrowserSessionHooks::default(),
+        );
+        let popup_page = browser
+            .pages
+            .list()
+            .await?
+            .into_iter()
+            .find(|page| page.tab_id.0 == 103)
+            .map(|page| page.page_id)
+            .ok_or_else(|| anyhow::anyhow!("fixture popup missing"))?;
+        call.state.browser.set_session_for_testing(browser).await;
+        call.state.session_tabs.enqueue_claim_tab_for_session(
+            103,
+            Some("T103".to_string()),
+            "s1".to_string(),
+            mine.convo_id().as_str().to_string(),
+            100,
+        );
+        call.state.session_tabs.drain_writes().await;
+        assert_eq!(
+            close_refusal(
+                &call.state,
+                &mine,
+                "tabs",
+                &json!({"action": "close", "page": popup_page.0}),
+            )
+            .await,
+            None,
+            "an inherited popup owner must be able to close its own popup"
+        );
+        assert_eq!(
+            close_refusal(
+                &call.state,
+                &mine,
+                "tabs",
+                &json!({"action": "close", "page": 2}),
+            )
+            .await
+            .as_deref()
+            .map(|refusal| refusal.contains("the user")),
+            Some(true),
+            "a user tab stays refused"
         );
         Ok(())
     }

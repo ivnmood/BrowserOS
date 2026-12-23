@@ -249,7 +249,8 @@ mod tests {
         assert!(!content.contains("tab group"), "{content}");
         assert!(!content.contains("tabs group as"), "{content}");
         assert!(content.contains("Call `name_session` early"));
-        assert!(content.contains("Preserve useful pages when the task ends."));
+        assert!(content.contains("Keep the tab strip clean"));
+        assert!(!content.contains("unless a tool reply asks you to close your task's tab group"));
         let automatic = load_browserclaw_skill(root.path(), TabGrouping::Automatic)?;
         assert_eq!(automatic.content(), embedded_browserclaw_skill());
         Ok(())

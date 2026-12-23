@@ -52,7 +52,8 @@ One rule: anything that needs a page hangs off a page handle, anything that does
 The return shapes below are stable. Do NOT probe them at runtime (no typeof / Object.keys / getOwnPropertyNames) and do NOT re-open a page to inspect what a call returned; that just piles up duplicate tabs.
 
 browser (nothing here takes a page):
-  browser.open(url)   -> a Page handle. Always opens in the background; it never switches the user's tab.
+  browser.open(url)   -> a Page handle. Reuses your task's working tab, or the tab already showing the exact url, and navigates it in the background; opens a tab only when the task has no reusable one. A matching tab is returned without a reload; call page.reload() when you need fresh data. It never switches the user's tab.
+  browser.pages.newPage(url) -> the page id of a tab that must stay open beside the current one; if your task already shows that exact url it returns that page instead of duplicating it, and `{ fresh: true }` forces a second tab (wrap it with browser.page(id) for a handle). Two `browser.open` calls running at the same time also each get their own tab.
   browser.page(id)    -> a Page handle for an id you already have. Safe to call on a handle too.
   browser.pages.list()-> [{ pageId, url, title, ownership, ownerLabel, ... }] for open tabs admitted by this task's target (every tab when unbound), including the user's and other agents'. `ownership` is "mine" | "user" | "other-agent"; "other-agent" tabs also carry ownerLabel. Act only on your own ("mine") tabs. Leave the others alone unless the user explicitly asks.
   browser.history({ maxResults }) / tabGroups(opts) / windows(opts)
@@ -88,14 +89,18 @@ Raw CDP: browser.cdp(method, params?, sessionId?) / page.cdp(method, paramsJson)
 
 What a run returns to you, its return value plus its logs, is kept inline up to 30000 UTF-8 bytes (raise it with maxChars, up to 150000). Past that you get a preview and output.id; use read_output in the same session to retrieve the complete JSON result and logs. The separate maximum return value is 2000000 bytes. Return only what the task needs to keep context small.
 
-Do the whole task in as few run calls as possible: loop over all the items in one call rather than one run per item. Parallelize independent work with Promise.all so N pages cost one wait cycle, not N. Keep steps on the same page sequential. The run budget includes navigation and waiting: batching reads of already-loaded pages is cheap, batching navigations is not, so keep it to about 5 fresh pages per call and split the rest into more calls. Efficient pattern:
-  const pages = await Promise.all(urls.map(u => browser.open(u)));
+Do the whole task in as few run calls as possible: loop over all the items in one call rather than one run per item. Parallelize independent extraction with Promise.all so N pages cost one wait cycle, not N; use `browser.pages.newPage` for those because `browser.open` intentionally reuses your working tab when calls are sequential. A `newPage` whose exact url your task already shows returns that page instead of adding a tab, so a retry does not pile tabs up. Close a batch's pages with `page.close()` as soon as it is read. Keep steps on the same page sequential. The run budget includes navigation and waiting: batching reads of already-loaded pages is cheap, batching navigations is not, so keep it to about 5 fresh pages per call and split the rest into more calls. Efficient pattern:
+  const pages = await Promise.all(
+    urls.map(async (u) => browser.page(await browser.pages.newPage(u)))
+  );
   await Promise.all(pages.map(p => p.waitForSelector('.result')));
-  return await Promise.all(pages.map(p => p.read()));"#;
+  const data = await Promise.all(pages.map(p => p.read()));
+  await Promise.all(pages.map(p => p.close()));
+  return data;"#;
 
 /// Appended to the description only for browsers with profile targeting; the matching SDK
 /// exports are installed under the same condition (see `install_globals`).
-const PROFILE_NOTE: &str = "Profile management: browser.profiles({ action: 'list'|'load', name?, browserProfileId? }) and browser.target({ action: 'get' }) (read status). Change selection between run calls with browser_target; mutating browser.target inside run returns target_change_in_run. All direct/tool/raw primitives in this run keep one captured view. Raw CDP methods follow the same captured profile/window scope; unsupported methods return target_scope_unsupported. With no browser_target selection, every primitive uses the browser's original Default profile (directory \"Default\"), not the focused window; browser.open opens a background window when the profile has none. Only regular profiles' normal windows and pages are admitted: OAuth/window.open popups return page_out_of_scope even in the selected profile; browser_target clear returns to Default and does not widen scope.";
+const PROFILE_NOTE: &str = "Profile management: browser.profiles({ action: 'list'|'load', name?, browserProfileId? }) and browser.target({ action: 'get' }) (read status). Change selection between run calls with browser_target; mutating browser.target inside run returns target_change_in_run. All direct/tool/raw primitives in this run keep one captured view. Raw CDP methods follow the same captured profile/window scope; unsupported methods return target_scope_unsupported. With no browser_target selection, every primitive uses the browser's original Default profile (directory \"Default\"), not the focused window; browser.open opens a background window when the profile has none. Only regular profiles' normal and popup windows and pages are admitted: window.open/OAuth popups are listed and operable like other pages, new pages and groups always target normal windows, and a strict pin restricts the task to its named normal window. Other window types return page_out_of_scope; browser_target clear returns to Default and does not widen scope.";
 
 const BOOTSTRAP_JS: &str = r#"
 (() => {
@@ -376,7 +381,18 @@ const BOOTSTRAP_JS: &str = r#"
 
   const browser = {
     page: (pageId) => pageHandle(pageId),
-    open: async (url, opts) => pageHandle(await call('pages.newPage', [url, opts])),
+    // Reuse is the default: the host navigates this task's working tab (or the tab
+    // already showing the url) and only creates a tab when the task has none. A
+    // stored helper that opened one page per step stops accumulating tabs.
+    open: async (url, opts) => {
+      const opened = await call('pages.open', [url, opts]);
+      if (opened && opened.reused) {
+        __browserosConsole.log(
+          `browser.open reused page ${opened.page} and made it your working tab; pass { fresh: true } to pages.newPage only when you need a second tab at this url.`
+        );
+      }
+      return pageHandle(opened && opened.page !== undefined ? opened.page : opened);
+    },
     history: (opts) => call('tool:history', [opts]),
     ...(__browserosFeatures.credentials
       ? { credentials: (opts) => call('tool:credentials', [opts]) }
@@ -394,6 +410,10 @@ const BOOTSTRAP_JS: &str = r#"
       : {}),
     pages: {
       list: () => call('pages.list', []),
+      // Lower-level forms: open reuses the task's working tab or exact url; newPage
+      // asks for a tab that stays open and only avoids duplicating the exact url. `fresh`
+      // forces a second tab.
+      open: (url, opts) => call('pages.open', [url, opts]),
       newPage: (url, opts) => call('pages.newPage', [url, opts]),
       close: (pageId) => call('pages.close', [pageId]),
       getInfo: (pageId) => call('pages.getInfo', [pageId]),
@@ -1128,12 +1148,9 @@ impl BrowserBridge {
             hook.end_page_work(page).await;
         }
         if let Some(hook) = &self.ctx.inner_call_hook {
-            if method == "pages.newPage"
-                && let Ok(BrowserCallValue::Json(Value::Number(number))) = &outcome
-                && let Some(page_id) = number.as_u64().and_then(|value| u32::try_from(value).ok())
-            {
-                hook.on_page_created(page_id).await;
-            }
+            // `pages.newPage` answers with a page id and `pages.open` with
+            // `{ page, reused }`. `open_page` already told the host whether it
+            // created the page, so this path only records the call.
             let output_token_estimate = match &outcome {
                 Ok(BrowserCallValue::Json(value)) => {
                     crate::token_estimate::estimate_json_output_tokens(value)
@@ -1238,6 +1255,77 @@ impl BrowserBridge {
         }
     }
 
+    /// One page-opening primitive for both SDK entry points.
+    ///
+    /// `reuse` is the difference between `browser.open` and `browser.pages.newPage`: the
+    /// first asks the host for the task's working tab or the exact URL; the second asks
+    /// for a tab that stays open, and the host only refuses to duplicate the URL the task
+    /// already shows. `fresh` skips that recall and creates the tab unconditionally.
+    async fn open_page(
+        &self,
+        args: &[Value],
+        reuse: bool,
+        method: &str,
+    ) -> Result<BrowserCallValue, String> {
+        // neo-local: the host may refuse page creation (see `before_page_create`).
+        if let Some(hook) = &self.ctx.inner_call_hook {
+            hook.before_page_create().await?;
+        }
+        let url = string_arg(args, 0, "url")?;
+        let opts = optional_object_arg(args, 1)?;
+        if opts.is_some_and(|options| options.contains_key("hidden")) {
+            return Err(format!("{method}: hidden is no longer supported"));
+        }
+        let window_id = optional_i64_field(opts, "windowId")?.map(WindowId);
+        let group_id = optional_string_field(opts, "tabGroupId")?;
+        let fresh = optional_bool_field(opts, "fresh")?.unwrap_or(false);
+        let tab_group_id = self
+            .control
+            .race(super::page_creation::tab_group_for_creation(
+                &self.ctx,
+                group_id.clone(),
+                window_id,
+            ))
+            .await?;
+        let opened = self
+            .control
+            .race(super::page_creation::open_page_by_policy(
+                &self.ctx,
+                &url,
+                NewPageOptions {
+                    // Always a background tab: an agent must never switch
+                    // the user's tab. A `background` option is ignored
+                    // rather than rejected so older scripts keep working.
+                    background: Some(true),
+                    window_id,
+                    tab_group_id,
+                    browser_context_id: None,
+                },
+                reuse,
+                fresh,
+                group_id.as_deref(),
+            ))
+            .await?;
+        if !opened.reused
+            && let Some(hook) = &self.ctx.inner_call_hook
+        {
+            // The policy, not the return type, decides whether this was a creation.
+            // `pages.newPage` can hand back a page the task already shows, and that
+            // page must not be claimed or grouped a second time.
+            hook.on_page_created(opened.page.page_id.0).await;
+        }
+        if reuse {
+            Ok(BrowserCallValue::Json(json!({
+                "page": opened.page.page_id.0,
+                "reused": opened.reused,
+            })))
+        } else {
+            // The legacy entry point's return type stays a number; stored helpers
+            // may do arithmetic or a typeof check on it.
+            Ok(BrowserCallValue::Json(json!(opened.page.page_id.0)))
+        }
+    }
+
     async fn dispatch(&self, method: &str, args: Vec<Value>) -> Result<BrowserCallValue, String> {
         match method {
             "pages.list" => {
@@ -1248,42 +1336,8 @@ impl BrowserBridge {
                 }
                 Ok(BrowserCallValue::Json(Value::Array(values)))
             }
-            "pages.newPage" => {
-                // neo-local: the host may refuse page creation (see `before_page_create`).
-                if let Some(hook) = &self.ctx.inner_call_hook {
-                    hook.before_page_create().await?;
-                }
-                let url = string_arg(&args, 0, "url")?;
-                let opts = optional_object_arg(&args, 1)?;
-                if opts.is_some_and(|options| options.contains_key("hidden")) {
-                    return Err("pages.newPage: hidden is no longer supported".to_string());
-                }
-                let window_id = optional_i64_field(opts, "windowId")?.map(WindowId);
-                let tab_group_id = self
-                    .control
-                    .race(super::page_creation::tab_group_for_creation(
-                        &self.ctx,
-                        optional_string_field(opts, "tabGroupId")?,
-                        window_id,
-                    ))
-                    .await?;
-                let page_id = self
-                    .control
-                    .race(self.ctx.browser.new_page(
-                        &url,
-                        NewPageOptions {
-                            // Always a background tab: an agent must never switch
-                            // the user's tab. A `background` option is ignored
-                            // rather than rejected so older scripts keep working.
-                            background: Some(true),
-                            window_id,
-                            tab_group_id,
-                            browser_context_id: None,
-                        },
-                    ))
-                    .await?;
-                Ok(BrowserCallValue::Json(json!(page_id.page_id.0)))
-            }
+            "pages.newPage" => self.open_page(&args, false, "pages.newPage").await,
+            "pages.open" => self.open_page(&args, true, "pages.open").await,
             "pages.close" => {
                 let page_id = page_arg(&args, 0)?;
                 // neo-local: the host decides whose page this is before it closes.
@@ -1860,6 +1914,17 @@ fn optional_string_field(
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(format!("{name} must be a string")),
+    }
+}
+
+fn optional_bool_field(
+    object: Option<&Map<String, Value>>,
+    name: &str,
+) -> Result<Option<bool>, String> {
+    match object.and_then(|object| object.get(name)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{name} must be a boolean")),
     }
 }
 
@@ -3818,6 +3883,157 @@ return seen;
             methods,
             vec!["nav.goto", "observe.snapshot", "tool:read", "tool:wait"]
         );
+        Ok(())
+    }
+
+    struct ReuseOne {
+        page: u32,
+    }
+
+    impl InnerCallHook for ReuseOne {
+        fn authorize<'a>(&'a self, _page: Option<u32>) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reusable_page<'a>(
+            &'a self,
+            _url: &'a str,
+            _group_id: Option<&'a str>,
+        ) -> BoxFuture<'a, Option<u32>> {
+            let page = self.page;
+            Box::pin(async move { Some(page) })
+        }
+
+        fn record<'a>(
+            &'a self,
+            _record: crate::framework::InnerCallRecord<'a>,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn on_page_created<'a>(&'a self, _page_id: u32) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct RecallOne {
+        page: u32,
+    }
+
+    impl InnerCallHook for RecallOne {
+        fn authorize<'a>(&'a self, _page: Option<u32>) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reusable_page_for_new_tab<'a>(
+            &'a self,
+            _url: &'a str,
+            _group_id: Option<&'a str>,
+        ) -> BoxFuture<'a, Option<u32>> {
+            let page = self.page;
+            Box::pin(async move { Some(page) })
+        }
+
+        fn record<'a>(
+            &'a self,
+            _record: crate::framework::InnerCallRecord<'a>,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn on_page_created<'a>(&'a self, _page_id: u32) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn newpage_returns_the_host_tab_that_already_shows_the_url() -> anyhow::Result<()> {
+        let connection = Arc::new(RunFakeConnection::new());
+        let mut ctx = test_ctx_for(connection.clone(), BrowserToolDefaults::default());
+        ctx.inner_call_hook = Some(Arc::new(RecallOne { page: 1 }));
+
+        let result = run_tool_with_ctx(
+            "return await browser.pages.newPage('https://example.com/');",
+            None,
+            &ctx,
+        )
+        .await?;
+        let structured = result
+            .structured_content
+            .ok_or_else(|| anyhow::anyhow!("structured content"))?;
+        assert_eq!(structured["value"], json!(1));
+        assert!(
+            connection.create_tab_params().is_empty(),
+            "pages.newPage must return the page the task already shows"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn newpage_fresh_creates_even_when_the_host_has_an_exact_page() -> anyhow::Result<()> {
+        let connection = Arc::new(RunFakeConnection::new());
+        let mut ctx = test_ctx_for(connection.clone(), BrowserToolDefaults::default());
+        ctx.inner_call_hook = Some(Arc::new(RecallOne { page: 1 }));
+
+        let result = run_tool_with_ctx(
+            "return await browser.pages.newPage('https://example.com', { fresh: true });",
+            None,
+            &ctx,
+        )
+        .await?;
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(connection.create_tab_params().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_open_reuses_the_host_lease_but_newpage_does_not() -> anyhow::Result<()> {
+        let connection = Arc::new(RunFakeConnection::new());
+        let mut ctx = test_ctx_for(connection.clone(), BrowserToolDefaults::default());
+        ctx.inner_call_hook = Some(Arc::new(ReuseOne { page: 1 }));
+
+        let reused = run_tool_with_ctx(
+            "const page = await browser.open('https://reused.example/');
+             return page.id;",
+            None,
+            &ctx,
+        )
+        .await?;
+        let structured = reused
+            .structured_content
+            .ok_or_else(|| anyhow::anyhow!("structured content"))?;
+        assert_eq!(structured["value"], json!(1));
+        assert!(
+            connection.create_tab_params().is_empty(),
+            "browser.open must not create a tab when the host leases one"
+        );
+
+        let fresh = run_tool_with_ctx(
+            "return await browser.pages.newPage('https://fresh.example/');",
+            None,
+            &ctx,
+        )
+        .await?;
+        assert!(!fresh.is_error, "{:?}", fresh.content);
+        assert_eq!(connection.create_tab_params().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_open_reports_a_created_page_to_the_host() -> anyhow::Result<()> {
+        let log = Arc::new(Mutex::new(HookLog::default()));
+        let ctx = ctx_with_hook(log.clone());
+        let result = run_tool_with_ctx(
+            "return await browser.open('https://created.example/');",
+            None,
+            &ctx,
+        )
+        .await?;
+        assert!(!result.is_error, "{:?}", result.content);
+        let log = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(log.created, vec![1]);
         Ok(())
     }
 

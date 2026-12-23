@@ -80,6 +80,46 @@ Changes:
 - Persist that state next to `target_bindings`.
 - The group part is partly done in `ce1409e6c`.
 
+## Class E. Every agent step leaves a tab
+
+What happened: one research task left a tab per page; a stateless reconnect left
+another tab for the same work, even after the group was merged.
+
+Root cause: the page-opening tools had only create semantics. `tabs new` and
+`browser.open` both called `Browser.createTab`; the only way back into an earlier
+tab was `tabs list` or `browser.pages.list()` plus an explicit page id, which a
+fresh run does not have. Group continuity kept the tabs together but did not make
+the next open reuse one.
+
+Changes:
+
+1. **A working tab per task.** The server records the tab a conversation created
+   or last acted on. `tabs action="open"` and `browser.open` navigate it; an exact
+   URL match returns the existing tab without a navigation. `tabs action="new"`
+   and `browser.pages.newPage` remain the explicit extra-tab paths.
+2. **Reuse is safe by construction.** Candidates come from the conversation's
+   owned pages and its product group. User tabs, pinned tabs, active tabs,
+   loading tabs, captcha tabs and tabs with pending help are skipped. A short
+   lease makes two parallel opens in one script create separate tabs.
+3. **The server owns it.** The policy is a host hook in `browseros-mcp` (the
+   crate cannot see ownership) and the selection lives in `claw-server`'s page
+   reuse module. Instructions and the skill say which action to choose, but the
+   tool names and the server enforce the behavior even when an agent ignores the
+   text.
+4. **No hard cap; the task's own tabs are the memory.** A page budget was tried
+   and removed: it blocks legitimate parallel work without teaching the agent
+   what it already has. Instead, an explicit new-tab request returns the page
+   already showing the exact URL (`fresh: true` forces a duplicate), and a
+   creation result lists the task's other open pages so the agent can close
+   finished ones itself.
+5. **A rollback knob.** `[tabs] reuse = false` in the behaviour file restores the
+   old create-on-open behavior without a rebuild.
+Done when: a fresh session's first `tabs action="open"` continues in a tab of
+the product group instead of creating one; `browser.open` in a run reuses the
+task's working tab; parallel opens still get separate tabs; no non-explicit path
+calls `Browser.createTab`; and `pages.newPage` at a URL the task already shows
+returns that page instead of a duplicate.
+
 ## Order and checks
 
 1. **A1–A2:** rules in the server plus checks in the tools. Tests: one per check. Live check: a script plays the part of a misbehaving agent.

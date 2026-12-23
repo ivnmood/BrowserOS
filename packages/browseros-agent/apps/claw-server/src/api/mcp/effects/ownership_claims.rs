@@ -1,6 +1,7 @@
 use crate::AppState;
 use crate::api::mcp::dispatch::{
-    ToolEffect, ToolEffectContext, ToolIdentity, extract_page_id, result_page_id,
+    ToolEffect, ToolEffectContext, ToolIdentity, extract_page_id, result_page_created,
+    result_page_id,
 };
 use browseros_core::{BrowserSession, PageId};
 use futures_util::future::BoxFuture;
@@ -21,15 +22,31 @@ pub fn apply(
             let Some(page_id) = result_page_id(context.result) else {
                 return Ok(None);
             };
-            record_new_page(
-                &context.call.state,
-                identity,
-                context.call.browser_session.as_ref(),
-                context.call.session_id.as_str(),
-                page_id,
-                context.call.started_at_ms,
-            )
-            .await;
+            if result_page_created(context.result) {
+                record_new_page(
+                    &context.call.state,
+                    identity,
+                    context.call.browser_session.as_ref(),
+                    context.call.session_id.as_str(),
+                    page_id,
+                    context.call.started_at_ms,
+                )
+                .await;
+            } else {
+                // A reused tab already has its owner, group and activity row. Re-claiming
+                // it would open a fresh session-tab window and make retention treat the
+                // tab as if it had just been created.
+                context
+                    .call
+                    .state
+                    .sessions
+                    .ownership()
+                    .set_working_page(
+                        identity.ownership_key.clone(),
+                        browseros_core::PageId(page_id),
+                    )
+                    .await;
+            }
         } else if context.call.flags.close_page
             && let Some(page_id) = extract_page_id(context.call)
         {

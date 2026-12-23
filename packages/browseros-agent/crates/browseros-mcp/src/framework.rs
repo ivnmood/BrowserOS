@@ -243,6 +243,50 @@ pub trait InnerCallHook: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Host policy for reusing an existing tab instead of creating one.
+    ///
+    /// Called by every page-opening path (`tabs action="open"`/`"new"` and
+    /// `browser.open`/`pages.newPage` in `run`). The host returns a page the caller owns
+    /// or shares through its task's tab group and leases it until
+    /// [`Self::finish_page_reuse`]; an in-flight lease is how two parallel calls in one
+    /// script still receive separate tabs. Returning `None` falls back to creating a page
+    /// through the view's normal scope checks.
+    fn reusable_page<'a>(
+        &'a self,
+        _url: &'a str,
+        _group_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<u32>> {
+        Box::pin(async { None })
+    }
+
+    /// Releases the lease [`Self::reusable_page`] took, on success and on every error path.
+    fn finish_page_reuse<'a>(&'a self, _page: u32) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Returns an existing tab already showing `url`, for an explicit new-tab request.
+    ///
+    /// Called only when `tabs action="new"` or `browser.pages.newPage` is about to
+    /// create and the caller did not pass `fresh: true`. Returning a page turns the call
+    /// into that page instead of a duplicate; the host leases it exactly as
+    /// [`Self::reusable_page`] does. This is how an agent that asks for a page at a URL
+    /// it already has open gets the tab it forgot about, without a tab-per-step.
+    fn reusable_page_for_new_tab<'a>(
+        &'a self,
+        _url: &'a str,
+        _group_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<u32>> {
+        Box::pin(async { None })
+    }
+
+    /// Page ids this task owns, for a short "what you already have open" note in a
+    /// creation result. The server uses it to keep the task's tabs in front of the agent
+    /// instead of imposing a cap: the agent sees what it has and can close what it no
+    /// longer needs. Hosts that keep no per-task ownership return an empty list.
+    fn task_page_ids<'a>(&'a self) -> BoxFuture<'a, Vec<u32>> {
+        Box::pin(async { Vec::new() })
+    }
+
     /// Called just before a primitive that addresses `page` runs, after `authorize`. The host may
     /// show that the page is being worked on, or refuse with `Err(reason)`, thrown to the script.
     /// Every `Ok` is followed by [`InnerCallHook::end_page_work`].

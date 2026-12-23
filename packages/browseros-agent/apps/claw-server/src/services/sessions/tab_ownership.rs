@@ -66,7 +66,21 @@ pub struct PageOwnership {
 struct Inner {
     page_owners: HashMap<PageId, ConvoId>,
     convos: HashMap<ConvoId, ConvoTabs>,
+    /// The tab a conversation last worked in. `tabs action="open"` and `browser.open`
+    /// navigate this tab, so the default path for a page is reuse rather than a new tab.
+    /// A conversation that comes back in a new session has no entry; its product's shared
+    /// tab group supplies the candidate there.
+    working_pages: HashMap<ConvoId, PageId>,
+    /// Pages whose reuse is being prepared right now. Two parallel opens in one script
+    /// both ask before either navigates; the second must create a tab instead of
+    /// navigating the page out from under the first. Entries expire so a dropped call
+    /// cannot wedge a tab forever.
+    reuse_leases: HashMap<PageId, std::time::Instant>,
 }
+
+/// A reuse lease is one page navigation, not a task lifetime. Anything longer is a crash
+/// guard, so a lost `finish_page_reuse` releases the page on its own.
+const REUSE_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Debug, Default)]
 struct ConvoTabs {
@@ -193,11 +207,31 @@ impl PageOwnership {
         }
         inner
             .convos
+            .entry(convo_id.clone())
+            .or_default()
+            .pages
+            .insert(page_id.clone());
+        // Creation is also the first use: the page a task just opened is the page its
+        // next `open` should continue in.
+        inner.working_pages.insert(convo_id, page_id);
+        inner.remove_empty_convos();
+    }
+
+    /// Records an already-existing page as owned without changing the conversation's working
+    /// tab. Popup windows opened by a task's page inherit ownership from their opener; they
+    /// become visible on a later `tabs list` and must not steal the working-tab pointer.
+    pub async fn inherit_page_owner(&self, convo_id: ConvoId, page_id: PageId) {
+        let mut inner = self.inner.write().await;
+        if inner.page_owners.contains_key(&page_id) {
+            return;
+        }
+        inner.page_owners.insert(page_id.clone(), convo_id.clone());
+        inner
+            .convos
             .entry(convo_id)
             .or_default()
             .pages
             .insert(page_id);
-        inner.remove_empty_convos();
     }
 
     pub async fn remove_page(&self, page_id: &PageId) -> Option<ConvoId> {
@@ -206,6 +240,7 @@ impl PageOwnership {
         if let Some(convo) = inner.convos.get_mut(&owner) {
             convo.pages.remove(page_id);
         }
+        forget_page(&mut inner, page_id);
         inner.remove_empty_convos();
         Some(owner)
     }
@@ -224,9 +259,46 @@ impl PageOwnership {
             {
                 convo.pages.remove(page_id);
             }
+            forget_page(&mut inner, page_id);
         }
         inner.remove_empty_convos();
         stale
+    }
+
+    /// Records the tab a conversation just worked in. Called on creation and on every
+    /// page-scoped action, so `open` follows the agent's attention instead of guessing.
+    pub async fn set_working_page(&self, convo_id: ConvoId, page_id: PageId) {
+        self.inner
+            .write()
+            .await
+            .working_pages
+            .insert(convo_id, page_id);
+    }
+
+    pub async fn working_page(&self, convo_id: &ConvoId) -> Option<PageId> {
+        self.inner.read().await.working_pages.get(convo_id).cloned()
+    }
+
+    /// Takes the short lease that makes one page safe to navigate for one open call.
+    /// `false` means another open is already preparing that page (or the map is
+    /// poisoned); the caller must create a tab or pick another page.
+    pub async fn try_begin_reuse(&self, page_id: &PageId) -> bool {
+        let mut inner = self.inner.write().await;
+        let now = std::time::Instant::now();
+        inner
+            .reuse_leases
+            .retain(|_, at| now.duration_since(*at) < REUSE_LEASE_TTL);
+        if inner.reuse_leases.contains_key(page_id) {
+            return false;
+        }
+        inner.reuse_leases.insert(page_id.clone(), now);
+        true
+    }
+
+    /// Releases a lease taken by [`Self::try_begin_reuse`]. Idempotent: a close or a
+    /// timeout may already have removed it.
+    pub async fn finish_reuse(&self, page_id: &PageId) {
+        self.inner.write().await.reuse_leases.remove(page_id);
     }
 
     pub async fn owned_pages(&self, convo_id: &ConvoId) -> BTreeSet<PageId> {
@@ -623,6 +695,11 @@ impl PageOwnership {
                 inner.page_owners.insert(page_id.clone(), to.clone());
             }
         }
+        // A continuing task inherits where the predecessor was working, unless it has
+        // already chosen a tab of its own; its own attention is the more recent one.
+        if let Some(working) = inner.working_pages.remove(from) {
+            inner.working_pages.entry(to.clone()).or_insert(working);
+        }
         let successor = inner.convos.entry(to.clone()).or_default();
         successor.pages.extend(moved.pages);
         if successor.group.is_none() {
@@ -639,14 +716,24 @@ impl PageOwnership {
     /// Removes all durable ownership and tab-group state for a conversation.
     pub async fn forget(&self, convo_id: &ConvoId) {
         let mut inner = self.inner.write().await;
+        inner.working_pages.remove(convo_id);
         if let Some(convo) = inner.convos.remove(convo_id) {
             for page_id in convo.pages {
+                // No open can still be preparing a page whose task is gone.
+                inner.reuse_leases.remove(&page_id);
                 if inner.page_owners.get(&page_id) == Some(convo_id) {
                     inner.page_owners.remove(&page_id);
                 }
             }
         }
     }
+}
+
+/// Drops every pointer that can keep a closed page alive. Both callers hold the write
+/// lock, so they can update the maps together.
+fn forget_page(inner: &mut Inner, page_id: &PageId) {
+    inner.reuse_leases.remove(page_id);
+    inner.working_pages.retain(|_, page| page != page_id);
 }
 
 impl Inner {
@@ -931,5 +1018,81 @@ mod tests {
                 .await
                 .is_some_and(|state| !state.title_sync_pending)
         );
+    }
+
+    #[tokio::test]
+    async fn creation_sets_the_working_page_and_a_close_forgets_it() {
+        let ownership = PageOwnership::new();
+        let convo = ConvoId::new("opencode/task");
+        ownership.claim_page(convo.clone(), PageId(4)).await;
+        assert_eq!(ownership.working_page(&convo).await, Some(PageId(4)));
+
+        ownership.claim_page(convo.clone(), PageId(9)).await;
+        assert_eq!(ownership.working_page(&convo).await, Some(PageId(9)));
+        ownership.remove_page(&PageId(9)).await;
+        assert_eq!(ownership.working_page(&convo).await, None);
+    }
+
+    #[tokio::test]
+    async fn inherited_popup_owner_does_not_move_the_working_tab_or_replace_an_owner() {
+        let ownership = PageOwnership::new();
+        let convo = ConvoId::new("codex/opener");
+        let other = ConvoId::new("codex/other");
+        ownership.claim_page(convo.clone(), PageId(1)).await;
+
+        ownership.inherit_page_owner(convo.clone(), PageId(2)).await;
+        assert_eq!(
+            ownership.owner_of_page(&PageId(2)).await,
+            Some(convo.clone())
+        );
+        assert_eq!(ownership.working_page(&convo).await, Some(PageId(1)));
+        assert!(ownership.owned_pages(&convo).await.contains(&PageId(2)));
+
+        ownership.inherit_page_owner(other.clone(), PageId(2)).await;
+        assert_eq!(
+            ownership.owner_of_page(&PageId(2)).await,
+            Some(convo.clone()),
+            "an unrelated conversation must not steal an owned popup"
+        );
+        ownership.inherit_page_owner(other.clone(), PageId(3)).await;
+        assert_eq!(
+            ownership.owner_of_page(&PageId(3)).await,
+            Some(other.clone())
+        );
+        assert_eq!(ownership.working_page(&other).await, None);
+    }
+
+    #[tokio::test]
+    async fn transfer_hands_the_working_page_to_a_continuing_task() {
+        let ownership = PageOwnership::new();
+        let from = ConvoId::new("codex/old");
+        let to = ConvoId::new("codex/new");
+        ownership.claim_page(from.clone(), PageId(4)).await;
+
+        ownership.transfer(&from, &to).await;
+        assert_eq!(ownership.working_page(&to).await, Some(PageId(4)));
+        assert_eq!(ownership.working_page(&from).await, None);
+
+        // A successor that already worked in a tab keeps its own pointer.
+        ownership.set_working_page(to.clone(), PageId(7)).await;
+        ownership.claim_page(from.clone(), PageId(5)).await;
+        ownership.transfer(&from, &to).await;
+        assert_eq!(ownership.working_page(&to).await, Some(PageId(7)));
+
+        ownership.forget(&to).await;
+        assert_eq!(ownership.working_page(&to).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_reuse_lease_is_exclusive_until_released() {
+        let ownership = PageOwnership::new();
+        let page = PageId(3);
+        assert!(ownership.try_begin_reuse(&page).await);
+        assert!(
+            !ownership.try_begin_reuse(&page).await,
+            "a parallel open must not navigate the same tab"
+        );
+        ownership.finish_reuse(&page).await;
+        assert!(ownership.try_begin_reuse(&page).await);
     }
 }

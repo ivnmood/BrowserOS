@@ -22,6 +22,20 @@ upstream release tag:
   folds duplicate groups into it (tabs are moved, never closed), and shares its
   lifecycle so no task closes the others' tabs. Discovery and creation are
   serialized per window and prefix.
+- **Tabs are reused, not multiplied.** Every page the agent opened used to be a
+  new `Browser.createTab`: `tabs action="new"` and `browser.open` had only create
+  semantics. Now `tabs action="open"` and `browser.open` navigate the task's
+  working tab (or return the tab already showing that exact URL), and
+  `tabs action="new"` / `browser.pages.newPage` still create a tab when the URL is
+  new but return the task's page that already shows the exact URL instead of a
+  duplicate (`fresh: true` forces one). Reuse is
+  ownership- and group-aware, so a reconnect continues in the product group's
+  tab; it skips user, pinned, active, loading, captcha and pending-help tabs, and
+  leases a tab while it navigates so parallel opens still get separate tabs. The
+  server records the working tab on creation and every page action, and a
+  creation result lists the task's other open pages so the agent can close
+  finished ones. A deployment can turn the policy off with `[tabs] reuse = false`.
+  There is no page cap: the task's own tabs are its memory.
 - **Cleanup never touches the group the person is viewing.** Collapsing a group
   hides its tabs and makes Chrome activate a neighbour; with several tabs on the
   same site that reads as the page jumping to the top. Retention now leaves the
@@ -40,6 +54,14 @@ upstream release tag:
   (`~/.local/share/applications` and `~/.config/autostart`).
 - **No extra windows.** `windows action="create"` is refused while the profile already has a
   visible normal window; the agent is told to open its page with `tabs action="new"`.
+- **Popup windows stay in task scope.** `window.open`, OAuth/login and support-chat popups
+  used to be invisible because task scope admitted only normal windows, so agents lost the
+  page and asked the user to move the tab into the main window. Listings and page operations
+  now include the selected profile's normal and popup windows, and popup pages can be read,
+  driven, uploaded to and closed. New pages, tab groups and `set_window` still use normal
+  windows only, and a strict pin still restricts calls to its named normal window. Popup
+  tabs inherit ownership from their opener (in memory and the durable ledger), so they show
+  as the task's own and close without `userRequested`.
 - **Skill flows on the free plan.** Saved skills compile into ultrafast flows that run on this
   computer; `sync_ultrafast_with_plan()` turns them on without a plan. `pursue` ("save your
   tokens") calls BrowserOS's licensed cloud service and still needs the paid plan. Two

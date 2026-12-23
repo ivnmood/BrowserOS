@@ -1,5 +1,5 @@
 use crate::api::mcp::dispatch::{ToolEffect, ToolEffectContext};
-use browseros_core::PageId;
+use browseros_core::{PageId, TabId, pages::PageInfo};
 use browseros_mcp::ToolResult;
 use futures_util::future::BoxFuture;
 use rmcp::model::ContentBlock;
@@ -49,8 +49,10 @@ pub(crate) async fn annotate_pages_with_ownership(
     id_field: &str,
 ) -> Vec<Value> {
     let ownership = state.sessions.ownership();
-    if let Some(browser) = state.browser.session().await {
-        reconcile_ownership(&browser, &ownership).await;
+    let browser = state.browser.session().await;
+    if let Some(browser) = &browser {
+        reconcile_ownership(browser, &ownership).await;
+        adopt_inherited_page_owners(state, browser, pages, id_field).await;
     }
     let labels = state
         .sessions
@@ -85,6 +87,82 @@ async fn reconcile_ownership(
     if browser.pages.list().await.is_ok() {
         ownership
             .prune_missing_pages(&browser.pages.known_page_ids().await)
+            .await;
+    }
+}
+
+/// Popup tabs opened by a task's page inherit the opener's owner through `Target.targetCreated`
+/// (`TabRegistry` writes the durable ledger). The in-memory ownership index is keyed by PageId
+/// and only claims pages the host opened through a tool, so adopt inherited popup owners here,
+/// when the page id first becomes visible in a listing. Follow the opener chain first, then
+/// the durable claim, so a reconnect or a racing event does not leave the popup labelled as
+/// the user's tab.
+async fn adopt_inherited_page_owners(
+    state: &crate::AppState,
+    browser: &browseros_core::BrowserSession,
+    pages: &[Value],
+    id_field: &str,
+) {
+    let ownership = state.sessions.ownership();
+    for page in pages {
+        let Some(page_id) = page_id(page, id_field).map(PageId) else {
+            continue;
+        };
+        if ownership.owner_of_page(&page_id).await.is_some() {
+            continue;
+        }
+        let Some(info) = browser.pages.get_info(page_id).await else {
+            continue;
+        };
+        adopt_inherited_page_owner(state, browser, &info).await;
+    }
+}
+
+/// Adopts an inherited undo/popup owner for one page from its opener chain or the durable
+/// ledger. Callers may use this outside listings too, before checking who may close a page.
+pub(crate) async fn adopt_inherited_page_owner(
+    state: &crate::AppState,
+    browser: &browseros_core::BrowserSession,
+    info: &PageInfo,
+) {
+    let ownership = state.sessions.ownership();
+    if ownership.owner_of_page(&info.page_id).await.is_some() {
+        return;
+    }
+    let mut tab_id = info.tab_id.0;
+    let mut owner = None;
+    for _ in 0..8 {
+        let Some(opener_tab) = state.tab_registry.opener_for_tab(tab_id).await else {
+            break;
+        };
+        let Some(opener_page) = browser.pages.get_info_by_tab(TabId(opener_tab)).await else {
+            break;
+        };
+        if let Some(found) = ownership.owner_of_page(&opener_page.page_id).await {
+            owner = Some(found);
+            break;
+        }
+        tab_id = opener_tab;
+    }
+    if owner.is_none() {
+        match state
+            .session_tabs
+            .open_claim_agent_for_tab(info.tab_id.0)
+            .await
+        {
+            Ok(found) => owner = found.map(crate::ids::ConvoId::new),
+            Err(error) => {
+                tracing::warn!(
+                    tab_id = info.tab_id.0,
+                    error = %error,
+                    "could not read inherited tab owner"
+                );
+            }
+        }
+    }
+    if let Some(owner) = owner {
+        ownership
+            .inherit_page_owner(owner, info.page_id.clone())
             .await;
     }
 }
@@ -410,6 +488,134 @@ mod tests {
             ownership.owner_of_page(&PageId(2)).await,
             None,
             "fresh global reconcile removes the closed hidden page"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn popup_ownership_is_adopted_from_its_opener_or_the_durable_ledger() -> anyhow::Result<()>
+    {
+        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        let call = tool_call("tabs", json!({"action":"list"})).await?;
+        let transport = ProfileConnection::new();
+        let browser = browseros_core::BrowserSession::new(
+            transport,
+            browseros_core::BrowserSessionHooks::default(),
+        );
+        let listed = browser.pages.list().await?;
+        let page_for_tab = |tab: i64| {
+            listed
+                .iter()
+                .find(|page| page.tab_id.0 == tab)
+                .map(|page| page.page_id.clone())
+                .ok_or_else(|| anyhow::anyhow!("fixture tab missing: {tab}"))
+        };
+        let opener_page = page_for_tab(101)?;
+        let popup_page = page_for_tab(103)?;
+        call.state.browser.set_session_for_testing(browser).await;
+        let caller = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+            .ownership_key
+            .clone();
+        call.state
+            .sessions
+            .ownership()
+            .claim_page(caller.clone(), opener_page.clone())
+            .await;
+        call.state
+            .tab_registry
+            .remember_opener_for_testing(103, 101)
+            .await;
+        let result = ToolResult::text(
+            "all tabs",
+            Some(json!({
+                "pages": [
+                    { "page": popup_page.0, "url": "https://popup.test", "title": "Popup" }
+                ]
+            })),
+        );
+        let annotated = apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?
+        .unwrap_or(result);
+        assert_eq!(
+            annotated.structured_content,
+            Some(json!({
+                "pages": [{
+                    "page": popup_page.0,
+                    "url": "https://popup.test",
+                    "title": "Popup",
+                    "ownership": "mine",
+                    "ownerAgentId": "codex-agile-alpaca",
+                    "ownerLabel": null
+                }]
+            }))
+        );
+        assert_eq!(
+            call.state.sessions.ownership().working_page(&caller).await,
+            Some(opener_page),
+            "adopting a popup must not steal the working-tab pointer"
+        );
+
+        // Without a live opener map, the inherited durable claim still identifies the owner
+        // (for example after the targetCreated event was missed or the server reconnected).
+        let second = tool_call("tabs", json!({"action":"list"})).await?;
+        let transport = ProfileConnection::new();
+        let browser = browseros_core::BrowserSession::new(
+            transport,
+            browseros_core::BrowserSessionHooks::default(),
+        );
+        let popup_page = browser
+            .pages
+            .list()
+            .await?
+            .into_iter()
+            .find(|page| page.tab_id.0 == 103)
+            .map(|page| page.page_id)
+            .ok_or_else(|| anyhow::anyhow!("fixture popup missing"))?;
+        second.state.browser.set_session_for_testing(browser).await;
+        let caller = second
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+            .ownership_key
+            .clone();
+        second.state.session_tabs.enqueue_claim_tab_for_session(
+            103,
+            Some("T103".to_string()),
+            "s1".to_string(),
+            caller.as_str().to_string(),
+            100,
+        );
+        second.state.session_tabs.drain_writes().await;
+        let result = ToolResult::text(
+            "all tabs",
+            Some(json!({
+                "pages": [
+                    { "page": popup_page.0, "url": "https://popup.test", "title": "Popup" }
+                ]
+            })),
+        );
+        let annotated = apply(ToolEffectContext {
+            call: &second,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?
+        .unwrap_or(result);
+        assert_eq!(
+            annotated
+                .structured_content
+                .as_ref()
+                .and_then(|data| data["pages"][0]["ownership"].as_str()),
+            Some("mine")
         );
         Ok(())
     }

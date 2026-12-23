@@ -18,6 +18,13 @@ use std::{fmt, num::NonZeroU32, time::Duration};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Behavior {
     pub tab_grouping: TabGrouping,
+    /// Whether `tabs action="open"` and a run's `browser.open` navigate the task's
+    /// working tab instead of creating one per call. Explicit `tabs action="new"` and
+    /// `browser.pages.newPage` still create a tab when the URL is new, but return the
+    /// task's page already showing the exact URL unless `fresh: true`. Hosted harnesses
+    /// default off because their own scheduler owns tab layout; a deployment that wants
+    /// it can turn it on.
+    pub page_reuse: bool,
     /// Grace after a session ends before its tabs and owned groups are cleaned up. Config
     /// passes this resolved value to both cleanup paths as `session_retention`, which also
     /// bounds the retained session state used to finish that cleanup.
@@ -48,6 +55,10 @@ impl Behavior {
                 ServerMode::Desktop => TabGrouping::Automatic,
                 ServerMode::Hosted => TabGrouping::Explicit,
             },
+            // Desktop agents share one visible browser with the person, so an agent that
+            // opened a tab per step is the failure this fixes. Hosted harnesses own their
+            // tab layout and opt in explicitly.
+            page_reuse: mode == ServerMode::Desktop,
             // A conversation that resumes takes its group back, so a finished group only
             // needs to outlast a short pause before it stops crowding the tab strip.
             tab_close_after: Duration::from_secs(30 * 60),
@@ -182,6 +193,14 @@ const KNOBS: &[Knob] = &[
         apply: |behavior, value| {
             let minutes: NonZeroU32 = value.try_into()?;
             behavior.tab_close_after = Duration::from_secs(u64::from(minutes.get()) * 60);
+            Ok(())
+        },
+    },
+    Knob {
+        section: "tabs",
+        key: "reuse",
+        apply: |behavior, value| {
+            behavior.page_reuse = value.try_into()?;
             Ok(())
         },
     },
@@ -384,7 +403,7 @@ mod tests {
     fn tests_that_what_a_newer_file_adds_keeps_its_default_and_is_reported()
     -> Result<(), toml::de::Error> {
         let applied = read(
-            "[tabs]\ngrouping = \"manual\"\nlimit = 4\n[scripts]\nisolated_world = \"yes\"\n[memory]\nbudget = 1\n",
+            "[tabs]\ngrouping = \"manual\"\nmax = 4\n[scripts]\nisolated_world = \"yes\"\n[memory]\nbudget = 1\n",
             hosted(),
         )?;
         assert_eq!(applied.behavior, hosted());
@@ -400,7 +419,7 @@ mod tests {
                     "tabs.grouping",
                     "unknown variant `manual`, expected `auto` or `explicit`"
                 ),
-                ignored("tabs.limit", "unknown key"),
+                ignored("tabs.max", "unknown key"),
             ]
         );
         Ok(())

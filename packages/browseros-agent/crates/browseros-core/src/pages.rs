@@ -112,6 +112,21 @@ pub struct PageInfo {
     pub live_browser_context_id: Option<BrowserContextId>,
 }
 
+/// Whether two page URLs address the same document for reuse purposes.
+///
+/// Browsers normalize some URLs in the address bar: an editor URL opened with a trailing
+/// slash often reads back without it. Reuse must not create a duplicate tab just because
+/// of that difference. Query and fragment still have to match, since they can select
+/// different content; only the path's trailing slash is folded.
+pub fn same_page_url(a: &str, b: &str) -> bool {
+    fn parts(url: &str) -> (&str, &str, &str) {
+        let (rest, fragment) = url.split_once('#').unwrap_or((url, ""));
+        let (base, query) = rest.split_once('?').unwrap_or((rest, ""));
+        (base.trim_end_matches('/'), query, fragment)
+    }
+    a == b || parts(a) == parts(b)
+}
+
 impl PageInfo {
     /// Native target and ownership distinguish an incarnation from a reusable PageId.
     /// Readiness/navigation may update presentation fields without changing this identity.
@@ -1120,11 +1135,31 @@ fn find_by_tab(pages: &HashMap<PageId, PageInfo>, tab_id: TabId) -> Option<PageI
 
 #[cfg(test)]
 mod tests {
-    use super::{NewPageOptions, PageManager, PageManagerHooks};
+    use super::{NewPageOptions, PageManager, PageManagerHooks, same_page_url};
     use crate::CdpConnection;
     use crate::testing::TestConnection;
     use serde_json::{Value, json};
     use std::error::Error;
+
+    #[test]
+    fn urls_differing_only_by_a_trailing_slash_address_the_same_page() {
+        assert!(same_page_url(
+            "https://example.test/edit/intro/",
+            "https://example.test/edit/intro"
+        ));
+        assert!(same_page_url(
+            "https://example.test/view?item=1",
+            "https://example.test/view/?item=1"
+        ));
+        assert!(!same_page_url(
+            "https://example.test/view?item=1",
+            "https://example.test/view?item=2"
+        ));
+        assert!(!same_page_url(
+            "https://example.test/view#a",
+            "https://example.test/view#b"
+        ));
+    }
 
     fn tab_json(tab_id: u64, target_id: &str) -> Value {
         json!({

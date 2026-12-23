@@ -795,13 +795,22 @@ async fn view_on(
 }
 
 #[tokio::test]
-async fn normal_window_projection_preserves_global_inventory_and_raw_sidecar() -> TestResult {
+async fn profile_projection_includes_popups_and_preserves_global_inventory_and_raw_sidecar()
+-> TestResult {
     let native = Native::new();
     let scoped = view(native, None).await;
     let listing = scoped.list_pages().await?;
-    assert_eq!(listing.pages.len(), 2);
-    assert_eq!(listing.hidden, 2);
+    // Windows 11 and 12 hold eng's normal tabs; window 13 is eng's popup. Only the
+    // sales-profile tab 4 stays hidden.
+    assert_eq!(listing.pages.len(), 3);
+    assert_eq!(listing.hidden, 1);
     assert_eq!(listing.live_page_ids.len(), 4);
+    assert!(
+        listing
+            .pages
+            .iter()
+            .any(|page| page.tab_id == TabId(3) && page.window_id == Some(WindowId(13)))
+    );
     assert_eq!(
         scoped.session.pages.known_page_ids().await,
         listing.live_page_ids
@@ -823,10 +832,78 @@ async fn normal_window_projection_preserves_global_inventory_and_raw_sidecar() -
             .iter()
             .map(|window| window.window_id)
             .collect::<Vec<_>>(),
-        vec![11, 12]
+        vec![11, 12, 13]
     );
     Ok(())
 }
+#[tokio::test]
+async fn popup_pages_are_operable_but_never_placement_or_a_pin() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let popup = page_id(&scoped, 3).await?;
+    assert_eq!(
+        scoped
+            .list_windows()
+            .await?
+            .iter()
+            .map(|window| window.window_id)
+            .collect::<Vec<_>>(),
+        vec![11, 12, 13]
+    );
+    // Window 13 is an active popup; placement still prefers a normal window.
+    assert_eq!(
+        scoped.scope()?.and_then(|scope| scope.placement_window),
+        Some(WindowId(12))
+    );
+    for window in [
+        WindowSelection::Working {
+            window_id: WindowId(13),
+        },
+        WindowSelection::Pinned {
+            window_id: WindowId(13),
+        },
+    ] {
+        let error = scoped
+            .resolve_intent(&ProfileSelector::Name("eng".into()), Some(window))
+            .await
+            .err()
+            .ok_or("a popup must never be a window selection")?;
+        code(error, "window_ineligible");
+    }
+    let created = scoped
+        .new_page("https://normal-placement.test/", NewPageOptions::default())
+        .await?;
+    assert_eq!(created.window_id, Some(WindowId(12)));
+    assert_eq!(native.calls("Browser.createTab")[0].params["windowId"], 12);
+
+    // A strict pin on a normal window still excludes the profile's popup.
+    let pinned = view(
+        native.clone(),
+        Some(WindowSelection::Pinned {
+            window_id: WindowId(11),
+        }),
+    )
+    .await;
+    let error = pinned
+        .close_page(popup.clone())
+        .await
+        .err()
+        .ok_or("pinned view admitted popup page")?;
+    code(error, "page_out_of_scope");
+    assert!(native.calls("Browser.closeTab").is_empty());
+
+    // Without a pin the popup page and its window can be operated on and closed.
+    let active = scoped
+        .cdp("Browser.getActiveTab", json!({"windowId": 13}), None)
+        .await?;
+    assert_eq!(active["tab"]["tabId"], 3);
+    scoped.close_page(popup).await?;
+    assert_eq!(native.calls("Browser.closeTab").len(), 1);
+    scoped.close_window(WindowId(13)).await?;
+    assert_eq!(native.calls("Browser.closeWindow").len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn focus_and_working_window_are_placement_while_pin_is_restriction() -> TestResult {
     let native = Native::new();
@@ -846,7 +923,9 @@ async fn focus_and_working_window_are_placement_while_pin_is_restriction() -> Te
         }),
     )
     .await;
-    assert_eq!(working.list_pages().await?.pages.len(), 2);
+    // A working-window selection affects placement, not which profile pages are visible;
+    // the eng popup (tab 3) is listed alongside the two normal-window tabs.
+    assert_eq!(working.list_pages().await?.pages.len(), 3);
     let created = working
         .new_page("https://created.test", NewPageOptions::default())
         .await?;
@@ -898,7 +977,7 @@ async fn agent_created_names_only_tabs_core_opened() -> TestResult {
     Ok(())
 }
 #[tokio::test]
-async fn legacy_or_missing_metadata_never_admits_and_popup_ids_fail_before_mutation() -> TestResult
+async fn legacy_or_missing_metadata_never_admits_and_foreign_ids_fail_before_mutation() -> TestResult
 {
     let native = Native::new();
     native.lock().windows[1]
@@ -910,14 +989,18 @@ async fn legacy_or_missing_metadata_never_admits_and_popup_ids_fail_before_mutat
         .ok_or("tab missing")?
         .remove("browserProfileId");
     let scoped = view(native.clone(), None).await;
-    assert!(scoped.list_pages().await?.pages.is_empty());
-    let popup = page_id(&scoped, 3).await?;
+    // Window 12's missing context keeps tab 2 hidden and tab 1 lost its profile; the eng
+    // popup (tab 3) is admitted like the profile's normal pages.
+    let listed = scoped.list_pages().await?;
+    assert_eq!(listed.pages.len(), 1);
+    assert_eq!(listed.pages[0].window_id, Some(WindowId(13)));
+    let foreign = page_id(&scoped, 4).await?;
     code(
         scoped
-            .close_page(popup)
+            .close_page(foreign)
             .await
             .err()
-            .ok_or("popup admitted")?,
+            .ok_or("foreign tab admitted")?,
         "page_out_of_scope",
     );
     code(
@@ -932,6 +1015,9 @@ async fn legacy_or_missing_metadata_never_admits_and_popup_ids_fail_before_mutat
         native.calls("Browser.closeTab").is_empty()
             && native.calls("Browser.closeWindow").is_empty()
     );
+    let popup = page_id(&scoped, 3).await?;
+    scoped.close_page(popup).await?;
+    assert_eq!(native.calls("Browser.closeTab").len(), 1);
     Ok(())
 }
 #[tokio::test]
@@ -3818,20 +3904,18 @@ async fn viewport_changes_never_reach_pages_outside_the_scope() -> TestResult {
     let scoped = view(native.clone(), None)
         .await
         .with_viewports(Arc::new(Viewports::default()));
-    // Tab 3 is the eng profile's popup, tab 4 belongs to the sales profile.
-    for tab in [3, 4] {
-        let page = page_id(&scoped, tab).await?;
-        let refused = scoped
-            .set_viewport(
-                page,
-                ViewportRequest::new(ViewportMode::Mobile, None)?,
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .err()
-            .ok_or("an out-of-scope page must be refused")?;
-        code(refused, "page_out_of_scope");
-    }
+    // Tab 4 belongs to the sales profile; tab 3 is the eng profile's popup, which is in scope.
+    let page = page_id(&scoped, 4).await?;
+    let refused = scoped
+        .set_viewport(
+            page,
+            ViewportRequest::new(ViewportMode::Mobile, None)?,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .err()
+        .ok_or("an out-of-scope page must be refused")?;
+    code(refused, "page_out_of_scope");
     for method in [
         "Emulation.setDeviceMetricsOverride",
         "Emulation.setUserAgentOverride",

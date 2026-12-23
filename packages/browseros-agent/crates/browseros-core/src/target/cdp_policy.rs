@@ -604,7 +604,7 @@ impl BrowserView {
         if expected_window.is_some_and(|expected| expected != window) {
             return Err(TargetError::GroupOutOfScope(id.into()).into());
         }
-        if self.validate_window(window).await.is_err() {
+        if self.validate_placeable_window(window).await.is_err() {
             return Err(TargetError::GroupOutOfScope(id.into()).into());
         }
         let tabs = self
@@ -632,6 +632,24 @@ impl BrowserView {
         Ok(())
     }
     async fn placement(&self, method: &str, params: &mut Value) -> Result<WindowId, CoreError> {
+        let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
+        let window = match params.get("windowId") {
+            Some(id) => WindowId(id.as_i64().ok_or_else(|| unsupported(method))?),
+            None => scope.placement_window.ok_or_else(|| {
+                TargetError::NoProfileWindow(scope.profile.browser_profile_id.clone())
+            })?,
+        };
+        self.validate_placeable_window(window).await?;
+        params["windowId"] = json!(window.0);
+        Ok(window)
+    }
+    /// Reads the active tab in a normal or popup window; unlike placement this is not a
+    /// creation target, so an admitted popup window may be queried.
+    async fn active_tab_window(
+        &self,
+        method: &str,
+        params: &mut Value,
+    ) -> Result<WindowId, CoreError> {
         let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
         let window = match params.get("windowId") {
             Some(id) => WindowId(id.as_i64().ok_or_else(|| unsupported(method))?),
@@ -690,7 +708,7 @@ impl BrowserView {
             "Browser.getActiveTab" => {
                 admission
                     .windows
-                    .push(self.placement(method, &mut params).await?);
+                    .push(self.active_tab_window(method, &mut params).await?);
             }
             "Browser.moveTab" => {
                 let page = self.native_tab(method, &params).await?;
@@ -703,7 +721,9 @@ impl BrowserView {
                         .as_i64()
                         .ok_or_else(|| unsupported(method))?,
                 );
-                self.validate_window(window).await?;
+                // Tabs move between normal windows; a popup's window has no tab strip to
+                // organize, so it is never a destination.
+                self.validate_placeable_window(window).await?;
                 admission.windows.push(window);
                 use_target_selector(method, &mut params, &page)?;
                 admission.tabs.push(page);
@@ -792,6 +812,9 @@ impl BrowserView {
                     return Err(unsupported(method));
                 }
                 if method != "Browser.removeTabsFromGroup" {
+                    if let Some(window) = window {
+                        self.validate_placeable_window(window).await?;
+                    }
                     admission.group_window = window;
                 }
                 if method == "Browser.addTabsToGroup" {
@@ -829,7 +852,8 @@ impl BrowserView {
                         .unwrap_or(&group["windowId"])
                         .as_i64()
                         .ok_or_else(|| unsupported(method))?;
-                    self.validate_window(WindowId(destination)).await?;
+                    self.validate_placeable_window(WindowId(destination))
+                        .await?;
                     admission.windows.push(WindowId(destination));
                     params["windowId"] = json!(destination);
                 }
@@ -882,7 +906,7 @@ impl BrowserView {
                         window["windowId"]
                             .as_i64()
                             .is_some_and(|id| admitted.contains(&id))
-                            && window["windowType"] == "normal"
+                            && matches!(window["windowType"].as_str(), Some("normal" | "popup"))
                             && window["browserProfileId"]
                                 == live.scope.profile.browser_profile_id.as_str()
                             && window["liveBrowserContextId"].as_str()

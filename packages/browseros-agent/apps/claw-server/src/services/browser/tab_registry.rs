@@ -43,6 +43,9 @@ impl TabIdentity {
 struct TargetMaps {
     target_by_tab: HashMap<i64, String>,
     tab_by_target: HashMap<String, i64>,
+    /// Popup tab -> opener tab, from `Target.targetCreated`. Ownership can be restored to the
+    /// live in-memory index from this chain without asking the browser again.
+    opener_by_tab: HashMap<i64, i64>,
     /// Chrome never reuses tab ids within a browser session, so live entries
     /// cannot alias these destroyed entries; lookups still prefer live.
     recently_destroyed: HashMap<i64, RecentlyDestroyed>,
@@ -184,6 +187,21 @@ impl TabRegistry {
         self.maps.read().await.tab_by_target.get(target_id).copied()
     }
 
+    /// The tab whose page opened `tab_id` in a popup or new window, when the creation event
+    /// carried an opener. Used to label the popup as the opener's owner before the next list.
+    pub async fn opener_for_tab(&self, tab_id: i64) -> Option<i64> {
+        self.maps.read().await.opener_by_tab.get(&tab_id).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn remember_opener_for_testing(&self, tab_id: i64, opener_tab_id: i64) {
+        self.maps
+            .write()
+            .await
+            .opener_by_tab
+            .insert(tab_id, opener_tab_id);
+    }
+
     async fn target_for_tab_cached(&self, tab_id: i64) -> Option<String> {
         let mut maps = self.maps.write().await;
         if let Some(target_id) = maps.target_by_tab.get(&tab_id) {
@@ -254,10 +272,16 @@ impl TabRegistry {
             .iter()
             .map(|tab| tab.target_id.as_str())
             .collect::<std::collections::HashSet<_>>();
+        let live_tabs = tabs
+            .iter()
+            .map(|tab| tab.tab_id)
+            .collect::<std::collections::HashSet<_>>();
         let stale_targets = {
             let mut maps = self.maps.write().await;
             let now = Instant::now();
             prune_recently_destroyed(&mut maps, now);
+            maps.opener_by_tab
+                .retain(|tab, opener| live_tabs.contains(tab) && live_tabs.contains(opener));
             let stale = maps
                 .tab_by_target
                 .iter()
@@ -338,6 +362,11 @@ impl TabRegistry {
                 if let Some(opener_tab_id) = opener_tab_id
                     && opener_tab_id != tab_id
                 {
+                    self.maps
+                        .write()
+                        .await
+                        .opener_by_tab
+                        .insert(tab_id, opener_tab_id);
                     self.inherit_owner(opener_tab_id, tab_id, target_id.to_string());
                 }
             }
@@ -354,6 +383,7 @@ impl TabRegistry {
         let mut maps = self.maps.write().await;
         if let Some(tab_id) = maps.tab_by_target.remove(target_id) {
             maps.target_by_tab.remove(&tab_id);
+            maps.opener_by_tab.remove(&tab_id);
             let now = Instant::now();
             prune_recently_destroyed(&mut maps, now);
             maps.recently_destroyed.insert(
@@ -750,6 +780,17 @@ mod tests {
             *inherited.lock().await,
             vec![(11, 22, "target-popup".to_string())]
         );
+        assert_eq!(map.opener_for_tab(22).await, Some(11));
+        map.handle_event(
+            1,
+            &CdpEvent {
+                method: "Target.targetDestroyed".to_string(),
+                params: json!({"targetId": "target-popup"}),
+                session_id: None,
+            },
+        )
+        .await;
+        assert_eq!(map.opener_for_tab(22).await, None);
     }
 
     #[tokio::test]

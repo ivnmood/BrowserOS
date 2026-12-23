@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 macro_rules! resume_guidance {
     () => {
         " To resume earlier work after a reconnect, pass the \
-remembered group id as groupId on tabs action=\"new\" instead, which also makes \
+remembered group id as groupId on tabs action=\"open\" instead, which also makes \
 that group's tabs read as yours again."
     };
 }
