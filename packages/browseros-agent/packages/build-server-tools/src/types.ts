@@ -24,6 +24,7 @@ export interface BuildArgs {
   upload: boolean
   versionedOnly: boolean
   ci: boolean
+  trim: boolean
 }
 
 export interface R2Config {
@@ -145,7 +146,7 @@ export type ProductCompiler<
   envVars: Record<string, string>,
   processEnv: NodeJS.ProcessEnv,
   version: string,
-  options?: { ci?: boolean },
+  options?: { ci?: boolean; trim?: boolean },
 ) => Promise<CompiledServerBinary[]>
 
 export interface ArtifactMetadataIdentity {

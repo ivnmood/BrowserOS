@@ -126,7 +126,7 @@ func runTest(cmd *cobra.Command, args []string) error {
 		Env:     env,
 		Restart: false,
 		Cmd: []string{
-			"bun", filepath.Join(serverDir, "src/index.ts"),
+			"bun", "--watch", filepath.Join(serverDir, "src/index.ts"),
 			"--config", sidecarPath,
 		},
 	}))

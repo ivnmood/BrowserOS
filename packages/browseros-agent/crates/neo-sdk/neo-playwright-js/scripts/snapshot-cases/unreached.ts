@@ -71,4 +71,23 @@ export const UNREACHED: Unreached[] = [
     reason:
       'Only a tree outside Playwright’s types makes today’s renderer throw. Rust decodes the cover’s tree before it prints the block and leaves a tree that does not decode with no block (neo-playwright action/cover.rs `block`), so the Rust block has no failure to fall back from.',
   },
+  {
+    file: 'src/prelude/snapshot-v1.ts',
+    from: ': clip(node.text, OWN_TEXT_CLIP)',
+    reason:
+      'No case holds an unnamed `generic` node with its own `text` (the ai distillation’s inline text), so this clipping branch is not reached. The Rust port clips the same text with `OWN_TEXT_CLIP`.',
+  },
+  {
+    file: 'src/prelude/cover.ts',
+    from: '? `${message}\\n${lines}`',
+    reason:
+      'No case’s covered-click message ends at the `On top:` line: `answer.ts` always appends `COVER_TAIL`, so the `end < 0` placement is not exercised.',
+  },
+  {
+    file: VENDORED_PRINTER,
+    from: 'else',
+    to: 'lines.push(escapedKey);',
+    reason:
+      'The non-regex printer keeps every text (`includeText` is true), so this `else` only runs in the regex mode, which is not ported (the Rust snapshot renderer design, 3.2).',
+  },
 ]

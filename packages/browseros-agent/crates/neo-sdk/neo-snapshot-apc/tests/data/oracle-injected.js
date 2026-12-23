@@ -1567,7 +1567,7 @@
   function isElementVisible(element) {
     return computeBox(element).visible;
   }
-  var kTextNodeRange = Symbol("playwrightTextNodeRange");
+  var kTextNodeRange = /* @__PURE__ */ Symbol("playwrightTextNodeRange");
   function isVisibleTextNode(node) {
     const document2 = node.ownerDocument;
     const range = document2[kTextNodeRange] ??= document2.createRange();
@@ -3267,7 +3267,7 @@
     csharp: { i: "IgnoreCase", m: "Multiline", s: "Singleline" }
   };
   function regexFlagsSuffix(body, flagsEnum, names) {
-    const flags = [...body.flags].filter((flag) => (flag in names)).map((flag) => `${flagsEnum}.${names[flag]}`);
+    const flags = [...body.flags].filter((flag) => flag in names).map((flag) => `${flagsEnum}.${names[flag]}`);
     return flags.length ? `, ${flags.join(" | ")}` : "";
   }
   function isRegExp(obj) {
@@ -4101,41 +4101,41 @@
     return false;
   }
   var kImplicitRoleByTagName = {
-    A: (e) => {
+    "A": (e) => {
       return e.hasAttribute("href") ? "link" : null;
     },
-    AREA: (e) => {
+    "AREA": (e) => {
       return e.hasAttribute("href") ? "link" : null;
     },
-    ARTICLE: () => "article",
-    ASIDE: () => "complementary",
-    BLOCKQUOTE: () => "blockquote",
-    BUTTON: () => "button",
-    CAPTION: () => "caption",
-    CODE: () => "code",
-    DATALIST: () => "listbox",
-    DD: () => "definition",
-    DEL: () => "deletion",
-    DETAILS: () => "group",
-    DFN: () => "term",
-    DIALOG: () => "dialog",
-    DT: () => "term",
-    EM: () => "emphasis",
-    FIELDSET: () => "group",
-    FIGURE: () => "figure",
-    FOOTER: (e) => closestCrossShadow(e, kAncestorPreventingLandmark) ? null : "contentinfo",
-    FORM: (e) => hasExplicitAccessibleName2(e) ? "form" : null,
-    H1: () => "heading",
-    H2: () => "heading",
-    H3: () => "heading",
-    H4: () => "heading",
-    H5: () => "heading",
-    H6: () => "heading",
-    HEADER: (e) => closestCrossShadow(e, kAncestorPreventingLandmark) ? null : "banner",
-    HR: () => "separator",
-    HTML: () => "document",
-    IMG: (e) => e.getAttribute("alt") === "" && !e.getAttribute("title") && !hasGlobalAriaAttribute2(e) && !hasTabIndex2(e) ? "presentation" : "img",
-    INPUT: (e) => {
+    "ARTICLE": () => "article",
+    "ASIDE": () => "complementary",
+    "BLOCKQUOTE": () => "blockquote",
+    "BUTTON": () => "button",
+    "CAPTION": () => "caption",
+    "CODE": () => "code",
+    "DATALIST": () => "listbox",
+    "DD": () => "definition",
+    "DEL": () => "deletion",
+    "DETAILS": () => "group",
+    "DFN": () => "term",
+    "DIALOG": () => "dialog",
+    "DT": () => "term",
+    "EM": () => "emphasis",
+    "FIELDSET": () => "group",
+    "FIGURE": () => "figure",
+    "FOOTER": (e) => closestCrossShadow(e, kAncestorPreventingLandmark) ? null : "contentinfo",
+    "FORM": (e) => hasExplicitAccessibleName2(e) ? "form" : null,
+    "H1": () => "heading",
+    "H2": () => "heading",
+    "H3": () => "heading",
+    "H4": () => "heading",
+    "H5": () => "heading",
+    "H6": () => "heading",
+    "HEADER": (e) => closestCrossShadow(e, kAncestorPreventingLandmark) ? null : "banner",
+    "HR": () => "separator",
+    "HTML": () => "document",
+    "IMG": (e) => e.getAttribute("alt") === "" && !e.getAttribute("title") && !hasGlobalAriaAttribute2(e) && !hasTabIndex2(e) ? "presentation" : "img",
+    "INPUT": (e) => {
       const type = e.type.toLowerCase();
       if (["email", "search", "tel", "text", "url", ""].includes(type)) {
         const list = getIdRefs2(e, e.getAttribute("list"))[0];
@@ -4149,37 +4149,37 @@
         return "button";
       return inputTypeToRole[type] || "textbox";
     },
-    INS: () => "insertion",
-    LI: () => "listitem",
-    MAIN: () => "main",
-    MARK: () => "mark",
-    MATH: () => "math",
-    MENU: () => "list",
-    METER: () => "meter",
-    NAV: () => "navigation",
-    OL: () => "list",
-    OPTGROUP: () => "group",
-    OPTION: () => "option",
-    OUTPUT: () => "status",
-    P: () => "paragraph",
-    PROGRESS: () => "progressbar",
-    SEARCH: () => "search",
-    SECTION: (e) => hasExplicitAccessibleName2(e) ? "region" : null,
-    SELECT: (e) => isListBoxSelect(e) ? "listbox" : "combobox",
-    STRONG: () => "strong",
-    SUB: () => "subscript",
-    SUP: () => "superscript",
-    SVG: () => "img",
-    TABLE: () => "table",
-    TBODY: () => "rowgroup",
-    TD: (e) => {
+    "INS": () => "insertion",
+    "LI": () => "listitem",
+    "MAIN": () => "main",
+    "MARK": () => "mark",
+    "MATH": () => "math",
+    "MENU": () => "list",
+    "METER": () => "meter",
+    "NAV": () => "navigation",
+    "OL": () => "list",
+    "OPTGROUP": () => "group",
+    "OPTION": () => "option",
+    "OUTPUT": () => "status",
+    "P": () => "paragraph",
+    "PROGRESS": () => "progressbar",
+    "SEARCH": () => "search",
+    "SECTION": (e) => hasExplicitAccessibleName2(e) ? "region" : null,
+    "SELECT": (e) => isListBoxSelect(e) ? "listbox" : "combobox",
+    "STRONG": () => "strong",
+    "SUB": () => "subscript",
+    "SUP": () => "superscript",
+    "SVG": () => "img",
+    "TABLE": () => "table",
+    "TBODY": () => "rowgroup",
+    "TD": (e) => {
       const table = closestCrossShadow(e, "table");
       const role = table ? getExplicitAriaRole2(table) : "";
       return role === "grid" || role === "treegrid" ? "gridcell" : "cell";
     },
-    TEXTAREA: () => "textbox",
-    TFOOT: () => "rowgroup",
-    TH: (e) => {
+    "TEXTAREA": () => "textbox",
+    "TFOOT": () => "rowgroup",
+    "TH": (e) => {
       const scope = e.getAttribute("scope");
       if (scope === "col" || scope === "colgroup")
         return "columnheader";
@@ -4202,10 +4202,10 @@
         return "rowheader";
       return "columnheader";
     },
-    THEAD: () => "rowgroup",
-    TIME: () => "time",
-    TR: () => "row",
-    UL: () => "list"
+    "THEAD": () => "rowgroup",
+    "TIME": () => "time",
+    "TR": () => "row",
+    "UL": () => "list"
   };
   function isHeaderCell2(element) {
     return !!element && elementSafeTagName(element) === "TH";
@@ -4216,16 +4216,16 @@
     return !!(element.textContent?.trim() || element.children.length > 0);
   }
   var kPresentationInheritanceParents = {
-    DD: ["DL", "DIV"],
-    DIV: ["DL"],
-    DT: ["DL", "DIV"],
-    LI: ["OL", "UL"],
-    TBODY: ["TABLE"],
-    TD: ["TR"],
-    TFOOT: ["TABLE"],
-    TH: ["TR"],
-    THEAD: ["TABLE"],
-    TR: ["THEAD", "TBODY", "TFOOT", "TABLE"]
+    "DD": ["DL", "DIV"],
+    "DIV": ["DL"],
+    "DT": ["DL", "DIV"],
+    "LI": ["OL", "UL"],
+    "TBODY": ["TABLE"],
+    "TD": ["TR"],
+    "TFOOT": ["TABLE"],
+    "TH": ["TR"],
+    "THEAD": ["TABLE"],
+    "TR": ["THEAD", "TBODY", "TFOOT", "TABLE"]
   };
   function getImplicitAriaRole2(element) {
     const implicitRole = kImplicitRoleByTagName[elementSafeTagName(element)]?.(element) || "";
@@ -4956,7 +4956,7 @@
   }
   var kAriaLevelRoles = ["heading", "listitem", "row", "treeitem"];
   function getAriaLevel(element) {
-    const native = { H1: 1, H2: 2, H3: 3, H4: 4, H5: 5, H6: 6 }[elementSafeTagName(element)];
+    const native = { "H1": 1, "H2": 2, "H3": 3, "H4": 4, "H5": 5, "H6": 6 }[elementSafeTagName(element)];
     if (native)
       return native;
     if (kAriaLevelRoles.includes(getAriaRole(element) || "")) {
@@ -5098,14 +5098,14 @@
     endDOMCaches();
   }
   var inputTypeToRole = {
-    button: "button",
-    checkbox: "checkbox",
-    image: "button",
-    number: "spinbutton",
-    radio: "radio",
-    range: "slider",
-    reset: "button",
-    submit: "button"
+    "button": "button",
+    "checkbox": "checkbox",
+    "image": "button",
+    "number": "spinbutton",
+    "radio": "radio",
+    "range": "slider",
+    "reset": "button",
+    "submit": "button"
   };
   function emptyCompositeString() {
     return { text: "" };
@@ -5352,7 +5352,7 @@
       return !!text.match(regex);
     return false;
   }
-  var cachedRegexSymbol = Symbol("cachedRegex");
+  var cachedRegexSymbol = /* @__PURE__ */ Symbol("cachedRegex");
   function cachedRegex(template) {
     if (template[cachedRegexSymbol] !== undefined)
       return template[cachedRegexSymbol];
@@ -5530,7 +5530,7 @@
     }
     return { json, iframeDepths };
   }
-  var elementSymbol = Symbol("element");
+  var elementSymbol = /* @__PURE__ */ Symbol("element");
   function ariaNodeElement(ariaNode) {
     return ariaNode[elementSymbol];
   }
@@ -5638,7 +5638,7 @@
   var kLayoutSelectorNames = ["left-of", "right-of", "above", "below", "near"];
   function layoutSelectorScore(name, element, inner, maxDistance) {
     const box = element.getBoundingClientRect();
-    const scorer = { "left-of": boxLeftOf, "right-of": boxRightOf, above: boxAbove, below: boxBelow, near: boxNear }[name];
+    const scorer = { "left-of": boxLeftOf, "right-of": boxRightOf, "above": boxAbove, "below": boxBelow, "near": boxNear }[name];
     let bestScore;
     for (const e of inner) {
       if (e === element)
@@ -8133,9 +8133,9 @@ ${value.stack}`;
       if (action === "drag")
         return { stop: () => "done" };
       const events = {
-        hover: this._hoverHitTargetInterceptorEvents,
-        tap: this._tapHitTargetInterceptorEvents,
-        mouse: this._mouseHitTargetInterceptorEvents
+        "hover": this._hoverHitTargetInterceptorEvents,
+        "tap": this._tapHitTargetInterceptorEvents,
+        "mouse": this._mouseHitTargetInterceptorEvents
       }[action];
       let result;
       let listener = (event) => {
@@ -8549,7 +8549,7 @@ ${value.stack}`;
       {
         if (expression === "to.be.in.viewport") {
           const ratio = await this.viewportRatio(element);
-          return { received: `viewport ratio ${ratio}`, matches: ratio > 0 && ratio > (options.expectedNumber ?? 0) - 0.000000001 };
+          return { received: `viewport ratio ${ratio}`, matches: ratio > 0 && ratio > (options.expectedNumber ?? 0) - 1e-9 };
         }
       }
       {
@@ -11531,7 +11531,7 @@ ${value.stack}`;
   }
 
   // crates/neo-sdk/neo-playwright-js/src/probe/option-slot.ts
-  var CHANGED = Symbol("option list changed");
+  var CHANGED = /* @__PURE__ */ Symbol("option list changed");
   function optionInSlot(select, slot) {
     if (!isSelect(select))
       throw new ProbeError("internal", `an option member names a <${select.localName}> as its select`);

@@ -103,7 +103,7 @@ async function readJson(path: string): Promise<unknown> {
  */
 export const MIN_INSTALL_BUN = '1.2.19'
 
-/** `bun@1.4.2` in the agent package's `packageManager` → `1.4.2`: a Bun to suggest. */
+/** `bun@1.5.0` in the agent package's `packageManager` → `1.5.0`: a Bun to suggest. */
 export async function pinnedBun(agentDir: string): Promise<string | null> {
   const manifest = (await readJson(join(agentDir, 'package.json'))) as {
     packageManager?: string

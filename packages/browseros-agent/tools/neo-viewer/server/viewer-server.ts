@@ -177,9 +177,8 @@ export async function startViewer(
     store,
     async stop() {
       await live.stop()
-      // Bun before 1.4.2 (the repo's pin) never settles `stop` once the server has closed a
-      // WebSocket itself, as the display relay does; a local Bun can be older, and Ctrl+C
-      // must still exit.
+      // Bun before 1.4.2 never settles `stop` once the server has closed a WebSocket itself, as
+      // the display relay does; a local Bun can be older, and Ctrl+C must still exit.
       await Promise.race([server.stop(true), Bun.sleep(STOP_WAIT_MS)])
       // Wakes span reads with what they have, so the joiner's drain below is quick.
       await telemetry.stop()

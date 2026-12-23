@@ -151,7 +151,7 @@ describe('findNode', () => {
         fallbacks: ['/brew'],
         ...nodes({
           '/old/node': { node: '20.11.0' },
-          '/bun/node': { node: '24.3.0', bun: '1.4.2' },
+          '/bun/node': { node: '24.3.0', bun: '1.5.0' },
           '/good/node': { node: '24.3.0' },
           '/brew/node': { node: '26.4.0' },
         }),
@@ -176,7 +176,7 @@ describe('findNode', () => {
         fallbacks: ['/brew'],
         ...nodes({
           '/old/node': { node: '20.11.0' },
-          '/bun/node': { node: '24.3.0', bun: '1.4.2' },
+          '/bun/node': { node: '24.3.0', bun: '1.5.0' },
         }),
       })
     expect(message).toThrow(

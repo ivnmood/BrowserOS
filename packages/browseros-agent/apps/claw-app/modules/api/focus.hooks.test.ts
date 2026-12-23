@@ -49,8 +49,8 @@ describe('useFocusBrowserTab', () => {
       },
     })
 
-    expect(useFocusBrowserTab.mutationFn({ browserTabId: 42 })).rejects.toThrow(
-      'No tab with id: 42',
-    )
+    await expect(
+      useFocusBrowserTab.mutationFn({ browserTabId: 42 }),
+    ).rejects.toThrow('No tab with id: 42')
   })
 })

@@ -48,7 +48,7 @@ focused unit tests. For registration parity under Bun tests, set `PLAYWRIGHT_SRC
 loader and compares spec, title path and source line: 2,552 registrations match its 2,619 tests;
 the extra 67 are the Node-only upstream page-screenshot spec, recorded as a load exclusion.
 
-Linux is authoritative. Docker builds with Rust 1.98.0, Bun 1.4.2, Node 24.22.2 and an explicit
+Linux is authoritative. Docker builds with Rust 1.98.0, Bun 1.5.0, Node 24.22.2 and an explicit
 multi-architecture Neo image digest. The server bundled in that browser image is disabled.
 From the repository root:
 

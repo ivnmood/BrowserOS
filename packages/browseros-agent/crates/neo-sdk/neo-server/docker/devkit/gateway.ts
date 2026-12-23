@@ -9,7 +9,7 @@
  *   browser ── http://127.0.0.1:<port> ──▶ gateway ── +Authorization ──▶ <upstream>/v1/...
  *
  * That turns a bearer-protected API into an unauthenticated one on localhost, so the guards in
- * `refusal()` run before any route. Run with Bun 1.4.2:
+ * `refusal()` run before any route. Run with Bun 1.5.0:
  *
  *   bun gateway.ts --port 16090 --upstream http://127.0.0.1:19300 --token-file <f> \
  *     --novnc-dir <d> --traces-dir <d>
@@ -400,6 +400,9 @@ function bridgeDisplay(ws: ServerWebSocket<DisplaySocket>): void {
   upstream.addEventListener('message', (event) => {
     if (!ws.data.browserGone) ws.send(event.data as ArrayBuffer)
   })
+  // Bun 1.5 reports a WebSocket error as an uncaught exception when no listener is attached.
+  // The close event that follows carries the failure, so let it do the reporting.
+  upstream.addEventListener('error', () => {})
   upstream.addEventListener('close', (event) => {
     if (ws.data.browserGone) return
     if (!ws.data.upstreamOpen) {

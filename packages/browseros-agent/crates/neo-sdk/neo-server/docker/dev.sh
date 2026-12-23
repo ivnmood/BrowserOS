@@ -28,7 +28,7 @@
 #   $NEO_DEV_HOME/host-token
 #   devkit/examples/check.sh runs the example scripts against the container.
 #
-# Setup, once: Docker, jq, openssl, npx (the gateway runs on Bun 1.4.2), and `bun install` in
+# Setup, once: Docker, jq, openssl, npx (the gateway runs on Bun 1.5.0), and `bun install` in
 # packages/browseros-agent (the viewer page loads noVNC from the neo-viewer tool's package).
 #
 # Testing a change (for agents): `./dev.sh up`, give the owner the viewer URL, and drive Neo only
@@ -63,7 +63,7 @@ HOST_URL=http://127.0.0.1:$NEO_HOST_PORT
 TRACES=$NEO_DEV_HOME/traces
 GATEWAY_PID=$NEO_DEV_HOME/gateway.pid
 GATEWAY_LOG=$NEO_DEV_HOME/gateway.log
-BUN_VERSION=1.4.2
+BUN_VERSION=1.5.0
 # The npm package of noVNC the neo-viewer tool depends on: its RFB client speaks the host API's
 # /v1/display. The SDK image itself carries no noVNC.
 NOVNC=$AGENT_DIR/tools/neo-viewer/node_modules/@novnc/novnc
@@ -112,7 +112,7 @@ start_gateway() {
   local bun pid
   bun=$(npx -y "bun@$BUN_VERSION" -e 'console.log(process.execPath)') || die "can't fetch Bun $BUN_VERSION with npx"
   mkdir -p "$TRACES"
-  nohup "$bun" "$HERE/devkit/gateway.ts" --port "$NEO_GATEWAY_PORT" --upstream "$HOST_URL" \
+  nohup "$bun" --watch "$HERE/devkit/gateway.ts" --port "$NEO_GATEWAY_PORT" --upstream "$HOST_URL" \
     --token-file "$HOST_TOKEN" --novnc-dir "$NOVNC" --traces-dir "$TRACES" \
     </dev/null >"$GATEWAY_LOG" 2>&1 &
   pid=$!

@@ -1570,7 +1570,7 @@
   function isElementVisible(element) {
     return computeBox(element).visible;
   }
-  var kTextNodeRange = Symbol("playwrightTextNodeRange");
+  var kTextNodeRange = /* @__PURE__ */ Symbol("playwrightTextNodeRange");
   function isVisibleTextNode(node) {
     const document2 = node.ownerDocument;
     const range = document2[kTextNodeRange] ??= document2.createRange();
@@ -3334,7 +3334,7 @@
     csharp: { i: "IgnoreCase", m: "Multiline", s: "Singleline" }
   };
   function regexFlagsSuffix(body, flagsEnum, names) {
-    const flags = [...body.flags].filter((flag) => (flag in names)).map((flag) => `${flagsEnum}.${names[flag]}`);
+    const flags = [...body.flags].filter((flag) => flag in names).map((flag) => `${flagsEnum}.${names[flag]}`);
     return flags.length ? `, ${flags.join(" | ")}` : "";
   }
   function isRegExp(obj) {
@@ -4028,7 +4028,7 @@
   var kLayoutSelectorNames = ["left-of", "right-of", "above", "below", "near"];
   function layoutSelectorScore(name, element, inner, maxDistance) {
     const box = element.getBoundingClientRect();
-    const scorer = { "left-of": boxLeftOf, "right-of": boxRightOf, above: boxAbove, below: boxBelow, near: boxNear }[name];
+    const scorer = { "left-of": boxLeftOf, "right-of": boxRightOf, "above": boxAbove, "below": boxBelow, "near": boxNear }[name];
     let bestScore;
     for (const e of inner) {
       if (e === element)
@@ -6338,9 +6338,9 @@ ${value.stack}`;
       if (action === "drag")
         return { stop: () => "done" };
       const events = {
-        hover: this._hoverHitTargetInterceptorEvents,
-        tap: this._tapHitTargetInterceptorEvents,
-        mouse: this._mouseHitTargetInterceptorEvents
+        "hover": this._hoverHitTargetInterceptorEvents,
+        "tap": this._tapHitTargetInterceptorEvents,
+        "mouse": this._mouseHitTargetInterceptorEvents
       }[action];
       let result;
       let listener = (event) => {
@@ -6754,7 +6754,7 @@ ${value.stack}`;
       {
         if (expression === "to.be.in.viewport") {
           const ratio = await this.viewportRatio(element);
-          return { received: `viewport ratio ${ratio}`, matches: ratio > 0 && ratio > (options.expectedNumber ?? 0) - 0.000000001 };
+          return { received: `viewport ratio ${ratio}`, matches: ratio > 0 && ratio > (options.expectedNumber ?? 0) - 1e-9 };
         }
       }
       {
@@ -9736,7 +9736,7 @@ ${value.stack}`;
   }
 
   // crates/neo-sdk/neo-playwright-js/src/probe/option-slot.ts
-  var CHANGED = Symbol("option list changed");
+  var CHANGED = /* @__PURE__ */ Symbol("option list changed");
   function optionInSlot(select, slot) {
     if (!isSelect(select))
       throw new ProbeError("internal", `an option member names a <${select.localName}> as its select`);

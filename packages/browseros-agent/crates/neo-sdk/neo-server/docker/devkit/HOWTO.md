@@ -36,7 +36,7 @@ Claude Code:
 
 After you change claw-sdk, run `./dev.sh up` again. It rebuilds only what changed and replaces the container and the gateway. To restart the gateway alone after editing `devkit/`, run `./dev.sh gateway`.
 
-Setup, once: Docker, `brew install jq openssl`, `npx` (the gateway runs on Bun 1.4.2, which `npx` fetches), and `bun install` in `packages/browseros-agent`: the viewer page loads noVNC from the neo-viewer tool's `@novnc/novnc`, because the SDK image ships none. No Rust toolchain on the Mac: `build.sh` compiles the server inside Docker.
+Setup, once: Docker, `brew install jq openssl`, `npx` (the gateway runs on Bun 1.5.0, which `npx` fetches), and `bun install` in `packages/browseros-agent`: the viewer page loads noVNC from the neo-viewer tool's `@novnc/novnc`, because the SDK image ships none. No Rust toolchain on the Mac: `build.sh` compiles the server inside Docker.
 
 ## Connect an MCP client
 

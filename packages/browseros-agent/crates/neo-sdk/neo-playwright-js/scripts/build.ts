@@ -261,7 +261,7 @@ export async function buildOutputs(): Promise<Output[]> {
   // A different Bun can change embedded bytes even when all source files are unchanged.
   if (Bun.version !== engines.bun)
     throw new Error(
-      `This build requires Bun ${engines.bun} (package.json engines.bun), but is running Bun ${Bun.version}. Use ~/.npm/_npx/22f2fe8d8bc13000/node_modules/.bin/bun scripts/build.ts (add --check to check committed outputs), or bunx bun@${engines.bun} scripts/build.ts.`,
+      `This build requires Bun ${engines.bun} (package.json engines.bun), but is running Bun ${Bun.version}. Use bunx bun@${engines.bun} scripts/build.ts (add --check to check committed outputs).`,
     )
   const { tag, commit } = vendoredVersion()
   const [

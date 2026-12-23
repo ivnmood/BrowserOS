@@ -14,7 +14,7 @@ it('tests that the committed classic asset matches a fresh build', async () => {
   const committed = readFileSync(assetPath, 'utf8')
   if (fresh !== committed) {
     throw new Error(
-      'Run bun run build:classic with Bun 1.4.2 in packages/agent-cursor',
+      'Run bun run build:classic with Bun 1.5.0 in packages/agent-cursor',
     )
   }
 })

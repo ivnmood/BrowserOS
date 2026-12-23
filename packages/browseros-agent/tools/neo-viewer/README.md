@@ -75,7 +75,7 @@ proved). An older Bun, or an install that still left something missing, stops wi
 the Bun needed and the command to run:
 
 ```text
-neo-viewer: its packages are missing or older than bun.lock (acorn missing), and Bun 1.2.18 cannot install them: it needs Bun 1.2.19 or newer. Run: cd …/packages/browseros-agent && npx -y bun@1.4.2 install --frozen-lockfile
+neo-viewer: its packages are missing or older than bun.lock (acorn missing), and Bun 1.2.18 cannot install them: it needs Bun 1.2.19 or newer. Run: cd …/packages/browseros-agent && npx -y bun@1.5.0 install --frozen-lockfile
 ```
 
 ### Instances

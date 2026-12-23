@@ -2,7 +2,7 @@
 # the final image contains the freshly built SDK, never the server bundled with BrowserOS.
 ARG NEO_IMAGE=ghcr.io/browseros-ai/neo@sha256:6b8939714b29538cb52765397cf14cbfbf71933732de19a350de1d268c51644d
 FROM node:24.22.2-bookworm-slim AS node
-FROM oven/bun:1.4.2 AS bun
+FROM oven/bun:1.5.0 AS bun
 FROM rust:1.98.0-bookworm AS builder
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun

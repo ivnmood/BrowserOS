@@ -32,6 +32,14 @@ export function parseBuildArgs(
       '--ci',
       'Build local release zip artifacts for CI without R2 and without requiring production env secrets',
     )
+    .option(
+      '--trim',
+      '(EXPERIMENTAL) Trim unused Bun/Node APIs from the compiled binaries',
+    )
+    .option(
+      '--no-trim',
+      'Keep the full Bun/Node API surface in the compiled binaries',
+    )
   program.parse(argv, { from: 'user' })
   const options = program.opts<{
     target: string
@@ -39,6 +47,7 @@ export function parseBuildArgs(
     upload: boolean
     versionedOnly: boolean
     ci: boolean
+    trim?: boolean
   }>()
 
   const ci = options.ci ?? false
@@ -57,6 +66,7 @@ export function parseBuildArgs(
     upload,
     versionedOnly,
     ci,
+    trim: options.trim ?? true,
   }
 }
 

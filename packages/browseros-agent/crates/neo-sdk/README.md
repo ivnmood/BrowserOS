@@ -177,7 +177,7 @@ options and the forbidden-dependency check for `neo-server` and `neo-playwright`
 conformance tables and `neo-captcha`'s test bed under the pinned Bun (`BUN=/path/to/bun` names one), and resolves the spec
 corpus add-on's lock file with `--locked`. Follow [STYLE.md](STYLE.md) and the workspace's
 contributor rules. Build the server with `cargo build -p neo-server --bin browseros-claw-sdk`.
-Use Bun 1.4.2 in `neo-playwright-js` for `bun run build`, `bun run build:check` and its tests.
+Use Bun 1.5.0 in `neo-playwright-js` for `bun run build`, `bun run build:check` and its tests.
 Regenerate the host contract from the agent root with `bun run codegen:neo-sdk-api`; never
 edit `neo-sdk-api/src/generated` by hand.
 

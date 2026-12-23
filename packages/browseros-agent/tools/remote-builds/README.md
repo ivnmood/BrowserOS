@@ -379,7 +379,7 @@ helpers so existing work is not unexpectedly cancelled by the new policy.
 Create the approved, dedicated VMs separately from jobs. Cloud-init installs Rust 1.98.0,
 clippy/rustfmt and complete Crabbox 0.83.0. Transfer the same audited source manifest, then run
 `bash tools/remote-builds/prepare.sh` on each worker. It installs pinned Docker/buildx,
-Node 26.13.0, Bun 1.4.2, registered arm64 QEMU and the browser/fonts from `browser.lock`;
+Node 26.13.0, Bun 1.5.0, registered arm64 QEMU and the browser/fonts from `browser.lock`;
 reconnect SSH afterward.
 
 **This prepares workers only.** After initializing the fresh pool below, complete

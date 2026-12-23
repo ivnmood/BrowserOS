@@ -92,6 +92,9 @@ export class DisplayRelay implements SocketSession {
     upstream.addEventListener('message', (event) => {
       this.toPage(event.data as string | ArrayBuffer)
     })
+    // Bun 1.5 reports a WebSocket error as an uncaught exception when no listener is attached.
+    // The close event that follows carries the failure, so let it do the reporting.
+    upstream.addEventListener('error', () => {})
     upstream.addEventListener('close', (event) => {
       this.clearConnectTimer()
       if (this.ended) return

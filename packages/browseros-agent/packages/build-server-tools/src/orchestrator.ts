@@ -233,7 +233,7 @@ export async function runCompiledResourceBuild<
       buildConfig.envVars,
       buildConfig.processEnv,
       buildConfig.version,
-      { ci: true },
+      { ci: true, trim: args.trim },
     )
     const localArtifacts = []
 
@@ -296,6 +296,7 @@ export async function runCompiledResourceBuild<
             buildConfig.envVars,
             buildConfig.processEnv,
             buildConfig.version,
+            { trim: args.trim },
           )
         : []
 

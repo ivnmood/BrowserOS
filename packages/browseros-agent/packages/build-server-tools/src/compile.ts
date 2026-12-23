@@ -76,11 +76,13 @@ async function compileTarget(
   target: BuildTarget,
   env: NodeJS.ProcessEnv,
   ci: boolean,
+  trim: boolean,
 ): Promise<string> {
   const binaryPath = compiledBinaryPath(product, target)
   const args = [
     'build',
     '--compile',
+    ...(trim ? ['--trim'] : []),
     bundledEntrypoint(product),
     '--outfile',
     binaryPath,
@@ -133,9 +135,10 @@ export async function compileProductBinaries(
   envVars: Record<string, string>,
   processEnv: NodeJS.ProcessEnv,
   version: string,
-  options?: { ci?: boolean },
+  options?: { ci?: boolean; trim?: boolean },
 ): Promise<CompiledServerBinary[]> {
   const ci = options?.ci ?? false
+  const trim = options?.trim ?? false
   rmSync(tmpRoot(product), { recursive: true, force: true })
   mkdirSync(binariesDir(product), { recursive: true })
   await bundleProduct(product, envVars, version)
@@ -143,7 +146,13 @@ export async function compileProductBinaries(
   const compiled: CompiledServerBinary[] = []
   try {
     for (const target of targets) {
-      const binaryPath = await compileTarget(product, target, processEnv, ci)
+      const binaryPath = await compileTarget(
+        product,
+        target,
+        processEnv,
+        ci,
+        trim,
+      )
       compiled.push({ target, binaryPath })
     }
   } finally {

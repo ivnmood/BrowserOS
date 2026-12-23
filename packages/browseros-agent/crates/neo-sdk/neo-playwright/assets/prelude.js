@@ -1193,7 +1193,7 @@ ${lines}${message.slice(end)}`;
           this.#pending.delete(event);
       });
     }
-    async#settled(event) {
+    async #settled(event) {
       const calls = event === undefined ? [...this.#pending.values()].flatMap((pending) => [...pending]) : [...this.#pending.get(event) ?? []];
       await Promise.all(calls);
     }
@@ -6496,7 +6496,7 @@ ${value.stack}`;
     csharp: { i: "IgnoreCase", m: "Multiline", s: "Singleline" }
   };
   function regexFlagsSuffix(body, flagsEnum, names) {
-    const flags = [...body.flags].filter((flag) => (flag in names)).map((flag) => `${flagsEnum}.${names[flag]}`);
+    const flags = [...body.flags].filter((flag) => flag in names).map((flag) => `${flagsEnum}.${names[flag]}`);
     return flags.length ? `, ${flags.join(" | ")}` : "";
   }
   function isRegExp3(obj) {
@@ -9680,7 +9680,7 @@ ${changes}`;
     toJSON() {
       return this._brand;
     }
-    async#op(op, site, api, timeout, args) {
+    async #op(op, site, api, timeout, args) {
       this.#live(api);
       const input = {
         target: this._brand,
@@ -9689,7 +9689,7 @@ ${changes}`;
       };
       return await invoke(op, site, { api, ...headerTimeout(api, timeout) }, input);
     }
-    async#read(op, site, api) {
+    async #read(op, site, api) {
       this.#live(api);
       const target = this._brand;
       return await send[op](site, { api, ...headerTimeout(api, 0) }, { target, strict: "strict" });
@@ -11112,7 +11112,7 @@ ${changes}`;
         this.#pulling = false;
       }
     }
-    async#run(uid) {
+    async #run(uid) {
       const site = INTERNAL_SITE;
       let remove = false;
       const registration = this.#byUid.get(uid);
@@ -11223,7 +11223,7 @@ ${changes}`;
       const api = "mouse.wheel";
       await send["mouse.wheel"](site, { api, timeoutMs: 0 }, { page: await this.#page._brand(api), deltaX, deltaY });
     }
-    async#clickAt(api, x, y, options) {
+    async #clickAt(api, x, y, options) {
       const site = captureSite();
       const page = await this.#page._brand(api);
       const picked = pick(options, OPTION_KEYS["mouse.click"]);
@@ -12212,7 +12212,7 @@ ${changes}`;
       }
       this.#pruneFrames();
     }
-    async#frameWaitFailed(api, frame, error) {
+    async #frameWaitFailed(api, frame, error) {
       if (frame._id === null || !(error instanceof Error) || Reflect.get(error, "code") !== "target_closed")
         return;
       if (this._closed || error.message.startsWith(`${api}: Navigating frame was detached!`)) {
@@ -12329,7 +12329,7 @@ ${changes}`;
       const signal = signalOf(api, options);
       await untilAborted(signal, () => abortedError(api, signal), () => this.#waitForURL(api, site, frame, url, waitUntil, timeout, signal));
     }
-    async#waitForURL(api, site, frame, url, waitUntil, timeout, signal) {
+    async #waitForURL(api, site, frame, url, waitUntil, timeout, signal) {
       const args = await frame._frameArgs(api);
       const nativeWait = async (work) => {
         try {
@@ -12388,7 +12388,7 @@ ${changes}`;
       const signal = signalOf(api, options);
       return await untilAborted(signal, () => abortedError(api, signal), () => this.#waitForNavigation(api, frame, options, signal));
     }
-    async#waitForNavigation(api, frame, options, signal) {
+    async #waitForNavigation(api, frame, options, signal) {
       const site = captureSite();
       const since = Date.now();
       let after = this.#liveHead;
@@ -12433,7 +12433,7 @@ ${changes}`;
         }
       }
     }
-    async#history(api, options = {}) {
+    async #history(api, options = {}) {
       const site = captureSite();
       const waitUntil = loadState(api, "waitUntil", options.waitUntil ?? "load");
       const signal = signalOf(api, options);
@@ -12670,7 +12670,7 @@ ${changes}`;
         this.#replyVersions = null;
       }
     }
-    async#openPage(api) {
+    async #openPage(api) {
       const site = captureSite();
       const opened = await send["context.newPage"](site, { api, timeoutMs: 0 }, {});
       const page = this._pageFromResult(opened.page, opened.url);
@@ -12838,7 +12838,7 @@ ${changes}`;
       this.expected = expected;
     }
     asymmetricMatch(other) {
-      const matches = typeof other === "object" && other !== null && Object.entries(this.expected).every(([key, item]) => (key in other) && equals(Reflect.get(other, key), item));
+      const matches = typeof other === "object" && other !== null && Object.entries(this.expected).every(([key, item]) => key in other && equals(Reflect.get(other, key), item));
       return this.inverse ? !matches : matches;
     }
     describe() {
@@ -12950,7 +12950,7 @@ ${changes}`;
       return false;
     if (Array.isArray(expected))
       return Array.isArray(received) && received.length === expected.length && expected.every((item, index) => matchesObject(received[index], item));
-    return Object.entries(expected).every(([key, item]) => (key in received) && matchesObject(Reflect.get(received, key), item));
+    return Object.entries(expected).every(([key, item]) => key in received && matchesObject(Reflect.get(received, key), item));
   }
 
   // crates/neo-sdk/neo-playwright/third_party/yaml/browser/dist/nodes/identity.js
@@ -12990,9 +12990,9 @@ ${changes}`;
   var hasAnchor = (node) => (isScalar(node) || isCollection(node)) && !!node.anchor;
 
   // crates/neo-sdk/neo-playwright/third_party/yaml/browser/dist/visit.js
-  var BREAK = Symbol("break visit");
-  var SKIP = Symbol("skip children");
-  var REMOVE = Symbol("remove node");
+  var BREAK = /* @__PURE__ */ Symbol("break visit");
+  var SKIP = /* @__PURE__ */ Symbol("skip children");
+  var REMOVE = /* @__PURE__ */ Symbol("remove node");
   function visit(node, visitor) {
     const visitor_ = initVisitor(visitor);
     if (isDocument(node)) {
@@ -13609,7 +13609,7 @@ ${changes}`;
           ref.node = node;
         return node;
       }
-      tagObj = value instanceof Map ? schema[MAP] : (Symbol.iterator in Object(value)) ? schema[SEQ] : schema[MAP];
+      tagObj = value instanceof Map ? schema[MAP] : Symbol.iterator in Object(value) ? schema[SEQ] : schema[MAP];
     }
     if (onTagObj) {
       onTagObj(tagObj);
@@ -17447,9 +17447,9 @@ ${end.comment}` : end.comment;
     }
   }
   // crates/neo-sdk/neo-playwright/third_party/yaml/browser/dist/parse/cst-visit.js
-  var BREAK2 = Symbol("break visit");
-  var SKIP2 = Symbol("skip children");
-  var REMOVE2 = Symbol("remove item");
+  var BREAK2 = /* @__PURE__ */ Symbol("break visit");
+  var SKIP2 = /* @__PURE__ */ Symbol("skip children");
+  var REMOVE2 = /* @__PURE__ */ Symbol("remove item");
   function visit2(cst, visitor) {
     if ("type" in cst && cst.type === "document")
       cst = { start: cst.start, value: cst.value };

@@ -45,4 +45,10 @@ describe('build CLI', () => {
       ),
     ).toThrow('--versioned-only requires upload')
   })
+
+  it('trims by default, with --trim and --no-trim overrides', () => {
+    expect(parseBuildArgs([], testProduct()).trim).toBe(true)
+    expect(parseBuildArgs(['--trim'], testProduct()).trim).toBe(true)
+    expect(parseBuildArgs(['--no-trim'], testProduct()).trim).toBe(false)
+  })
 })

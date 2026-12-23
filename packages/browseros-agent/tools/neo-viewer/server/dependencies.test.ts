@@ -66,11 +66,11 @@ const PROBLEMS = [
 ]
 
 test('missing or stale packages: any Bun at or above the minimum installs them itself', () => {
-  for (const bunVersion of [MIN_INSTALL_BUN, '1.3.6', '1.4.2', '1.4.4']) {
+  for (const bunVersion of [MIN_INSTALL_BUN, '1.3.6', '1.4.4', '1.5.0']) {
     const plan = planDependencies({
       problems: PROBLEMS,
       bunVersion,
-      pinned: '1.4.2',
+      pinned: '1.5.0',
       agentDir: '/repo/packages/browseros-agent',
     })
     expect(plan).toEqual({
@@ -87,7 +87,7 @@ test('below the minimum: one line naming the Bun needed and the exact command', 
     const plan = planDependencies({
       problems: PROBLEMS,
       bunVersion,
-      pinned: '1.4.2',
+      pinned: '1.5.0',
       agentDir: '/repo/packages/browseros-agent',
     })
     const message = plan.kind === 'stop' ? plan.message : ''
@@ -95,7 +95,7 @@ test('below the minimum: one line naming the Bun needed and the exact command', 
     expect(message).toContain(`Bun ${bunVersion} cannot install them`)
     expect(message).toContain(`it needs Bun ${MIN_INSTALL_BUN} or newer`)
     expect(message).toEndWith(
-      'Run: cd /repo/packages/browseros-agent && npx -y bun@1.4.2 install --frozen-lockfile',
+      'Run: cd /repo/packages/browseros-agent && npx -y bun@1.5.0 install --frozen-lockfile',
     )
   }
   // Nothing missing: nothing to say, whatever the Bun.
@@ -103,7 +103,7 @@ test('below the minimum: one line naming the Bun needed and the exact command', 
     planDependencies({
       problems: [],
       bunVersion: '1.1.0',
-      pinned: '1.4.2',
+      pinned: '1.5.0',
       agentDir: '/repo',
     }),
   ).toEqual({ kind: 'ready' })
@@ -113,7 +113,7 @@ test('the printed command survives a checkout path with spaces or quotes', () =>
   const stop = planDependencies({
     problems: [{ name: 'react', installed: null, locked: '19.3.0' }],
     bunVersion: '1.2.0',
-    pinned: '1.4.2',
+    pinned: '1.5.0',
     agentDir: "/Users/me/my repo's/agent",
   })
   expect(stop.kind === 'stop' && stop.message).toContain(
@@ -134,7 +134,7 @@ describe('a start with packages missing', () => {
     const root = await mkdtemp(join(tmpdir(), 'neo-viewer-ensure-'))
     dirs.push(root)
     const tool = join(root, 'tool')
-    await writeJson(join(root, 'package.json'), { packageManager: 'bun@1.4.2' })
+    await writeJson(join(root, 'package.json'), { packageManager: 'bun@1.5.0' })
     await writeFile(
       join(root, 'bun.lock'),
       '{ "lockfileVersion": 1, "packages": { "alpha": ["alpha@1.1.0", "", {}, "sha512-a"], }, }',
@@ -196,7 +196,7 @@ describe('a start with packages missing', () => {
     expect(message).toContain(
       'with Bun 1.4.4 did not link alpha 1.0.0 (lockfile 1.1.0)',
     )
-    expect(message).toEndWith(`npx -y bun@1.4.2 install --frozen-lockfile`)
+    expect(message).toEndWith(`npx -y bun@1.5.0 install --frozen-lockfile`)
   })
 
   test('a failed install stops with its output kept for the owner', async () => {

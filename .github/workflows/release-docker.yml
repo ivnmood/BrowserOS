@@ -314,7 +314,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         if: inputs.verify_paid && matrix.arch == 'amd64'
         with:
-          bun-version: 1.4.2
+          bun-version: 1.5.0
       - name: Verify paid demo
         if: inputs.verify_paid && matrix.arch == 'amd64'
         working-directory: packages/browseros-agent

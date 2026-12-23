@@ -50,17 +50,12 @@ var __toCommonJS = (from) => {
   return entry;
 };
 var __moduleCache;
-var __returnValue = (v) => v;
-function __exportSetter(name, newValue) {
-  this[name] = __returnValue.bind(null, newValue);
-}
 var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
       enumerable: true,
-      configurable: true,
-      set: __exportSetter.bind(all, name)
+      configurable: true
     });
 };
 
@@ -544,7 +539,7 @@ class Path {
   }
   atFraction(frac) {
     const len = this.length;
-    if (len < 0.000000001)
+    if (len < 1e-9)
       return this.f(Math.min(Math.max(frac, 0), 1));
     if (frac > 1) {
       return pt(this.p1.x + this.t1.x * (frac - 1) * len, this.p1.y + this.t1.y * (frac - 1) * len);
@@ -732,7 +727,7 @@ function speedShaped(from, aim, path, shape, ms) {
       else
         hi = mid;
     }
-    const f = (target - ts[lo]) / Math.max(ts[hi] - ts[lo], 0.000000001);
+    const f = (target - ts[lo]) / Math.max(ts[hi] - ts[lo], 1e-9);
     return path.atFraction((lo + f) / N);
   }, ms), from, aim);
 }

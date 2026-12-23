@@ -42,11 +42,11 @@ echo "d28a96af6c38596f6d9d97c0ee531c13d238d757742387d1928de822d959e997  $tempora
 sudo install -d /opt/remote-builds/node-26.13.0
 sudo tar -xf "$temporary/node.tar.xz" --strip-components=1 -C /opt/remote-builds/node-26.13.0
 for executable in node npm npx; do sudo ln -sfn "/opt/remote-builds/node-26.13.0/bin/$executable" "/usr/local/bin/$executable"; done
-curl -fsSL --retry 3 https://github.com/oven-sh/bun/releases/download/bun-v1.4.2/bun-linux-x64.zip -o "$temporary/bun.zip"
-echo "36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913  $temporary/bun.zip" | sha256sum -c -
+curl -fsSL --retry 3 https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip -o "$temporary/bun.zip"
+echo "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e  $temporary/bun.zip" | sha256sum -c -
 unzip -q "$temporary/bun.zip" -d "$temporary/bun"
 sudo install -m 0755 "$temporary/bun/bun-linux-x64/bun" /usr/local/bin/bun
-[ "$(bun --version)" = 1.4.2 ]
+[ "$(bun --version)" = 1.5.0 ]
 [ "$(node --version)" = v26.13.0 ]
 
 # The same locked browser and fonts as neo-spec.yml, without a developer's profile.

@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "description": "Local dev tool: an MCP proxy in front of the Neo SDK image that logs every run() call per agent task, with a web UI. Not shipped.",
   "scripts": {
-    "start": "bun server/main.ts",
+    "start": "bun --watch server/main.ts",
     "test": "bun test server shared web",
     "test:real-image": "bun test tests",
     "typecheck": "tsc --noEmit",

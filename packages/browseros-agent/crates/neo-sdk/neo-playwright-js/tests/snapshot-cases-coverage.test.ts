@@ -6,8 +6,9 @@
  *
  * The cases run in a child `bun test --coverage` (support/snapshot-cases-run.ts) so that only
  * they are measured, not this package's other suites. Bun marks lines differently from one
- * version to the next (1.4.4 finds a branch inside a line that 1.4.2 counts as run), so the
- * report is the pinned Bun's, as the built files are; another version is refused, not judged.
+ * version to the next (1.4.4 finds a branch inside a line that 1.4.2 counts as run, and 1.5.0
+ * changes the report again), so the report is the pinned Bun's, as the built files are; another
+ * version is refused, not judged.
  */
 import { expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'

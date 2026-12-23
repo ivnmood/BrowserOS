@@ -104,7 +104,7 @@ shape checks. See `src/op.rs`'s module docs for the complete adding-an-op workfl
    the Rust handler types or route rows, then run
    `cargo test -p neo-playwright --test wire_generated` from `packages/browseros-agent` to
    regenerate (a stale file is rewritten and the test fails; review it and rerun).
-5. Rebuild the assets with `bun run build` in `crates/neo-sdk/neo-playwright-js` (Bun 1.4.2,
+5. Rebuild the assets with `bun run build` in `crates/neo-sdk/neo-playwright-js` (Bun 1.5.0,
    the repo's pinned version), then run `bun run build:check` and the crate's engine guards.
    The build also refreshes the probe and wire recordings; review them along with the
    bundles. Run `node scripts/probe-smoke.mjs` there against a throwaway browser.

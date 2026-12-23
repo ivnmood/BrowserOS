@@ -73,7 +73,7 @@ describe('compiled resource orchestration', () => {
       expect(resolvedProduct).toBe(product)
       expect(targets.map((target) => target.id)).toEqual(['darwin-arm64'])
       expect(version).toBe('1.2.3')
-      expect(options).toEqual({ ci: true })
+      expect(options).toEqual({ ci: true, trim: true })
       return [{ target, binaryPath }]
     }
 
