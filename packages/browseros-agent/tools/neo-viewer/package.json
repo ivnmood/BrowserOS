@@ -25,7 +25,7 @@
     "@tailwindcss/oxide": "^4.3.5",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "linkedom": "^0.18.13",
+    "linkedom": "^0.18.15",
     "tailwindcss": "^4.3.5"
   }
 }
